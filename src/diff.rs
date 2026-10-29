@@ -18,6 +18,7 @@ pub fn smallest_unified_diff(
     new: &str,
     old_name: &str,
     new_name: &str,
+    context_lines: usize,
     budget: Duration,
 ) -> Option<ChosenDiff> {
     const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
@@ -47,7 +48,7 @@ pub fn smallest_unified_diff(
             .diff_lines(old, new);
         let patch = diff
             .unified_diff()
-            .context_radius(3)
+            .context_radius(context_lines)
             .header(old_name, new_name)
             .to_string();
         let candidate = ChosenDiff { algorithm, patch };
@@ -72,6 +73,7 @@ mod tests {
             "one\nthree\n",
             "a/file.rs",
             "b/file.rs",
+            3,
             Duration::from_secs(1),
         )
         .unwrap();
@@ -82,7 +84,7 @@ mod tests {
     #[test]
     fn refuses_a_zero_budget() {
         assert_eq!(
-            smallest_unified_diff("a", "b", "a", "b", Duration::ZERO),
+            smallest_unified_diff("a", "b", "a", "b", 3, Duration::ZERO),
             None
         );
     }
