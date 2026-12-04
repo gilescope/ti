@@ -1,5 +1,7 @@
+use crate::layout::{self, Row, SplitMode, half_widths};
 use crate::{
-    git::{Change, ChangeGroup, ChangeKind, Commit, Folder, Repository},
+    diff::expand_tabs,
+    git::{BranchHistory, Change, ChangeGroup, ChangeKind, Commit, Repository},
     render,
 };
 use anyhow::{Context, Result};
@@ -10,24 +12,15 @@ use std::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+/// Narrowest the file pane goes: room for the title and the key footer.
+pub const MIN_TREE_WIDTH: u16 = 20;
+
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(125);
 
 #[derive(Debug, Clone)]
 pub enum TreeItem {
-    Group {
-        label: String,
-        expanded: bool,
-    },
-    Folder {
-        label: String,
-        expanded: bool,
-        depth: usize,
-        key: String,
-    },
-    File {
-        change: Change,
-        depth: usize,
-    },
+    Group { label: String, expanded: bool },
+    File { change: Change },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,26 +38,22 @@ struct CopyPoint {
 impl TreeItem {
     pub fn label(&self) -> &str {
         match self {
-            Self::Group { label, .. } | Self::Folder { label, .. } => label,
-            Self::File { change, .. } => change
-                .path
-                .file_name()
-                .and_then(|p| p.to_str())
-                .unwrap_or("<non-UTF-8 path>"),
+            Self::Group { label, .. } => label,
+            Self::File { change } => change.path.to_str().unwrap_or("<non-UTF-8 path>"),
         }
     }
 
     pub fn depth(&self) -> usize {
         match self {
             Self::Group { .. } => 0,
-            Self::Folder { depth, .. } | Self::File { depth, .. } => *depth,
+            Self::File { .. } => 1,
         }
     }
 
     pub fn change(&self) -> Option<&Change> {
         match self {
-            Self::File { change, .. } => Some(change),
-            _ => None,
+            Self::File { change } => Some(change),
+            Self::Group { .. } => None,
         }
     }
 }
@@ -75,14 +64,25 @@ pub struct App {
     groups: Vec<ChangeGroup>,
     commit_offset: usize,
     pub selected_commit: Option<Commit>,
+    branch_history: Option<BranchHistory>,
     pub items: Vec<TreeItem>,
     pub selected: usize,
+    /// The selected change's patch as Git produced it: the source of hunks for `git apply`.
+    pub(crate) patch: String,
+    /// `patch` and the file contents with tabs expanded for display and copying.
     pub diff: String,
     pub file: String,
     /// Syntax-highlighted lines are prepared only when the selected file changes,
     /// never as part of the terminal's redraw loop.
     pub rendered_diff: Vec<Line<'static>>,
     pub rendered_file: Vec<Line<'static>>,
+    /// Which diff lines share a display row (see `layout`), for the pane
+    /// width last drawn. `layout_text` is the text of those rows, and is
+    /// `None` when nothing is split so rows are just the lines of `diff`.
+    pub split_mode: SplitMode,
+    pub diff_rows: Vec<Row>,
+    layout_text: Option<String>,
+    layout_width: usize,
     pub file_view: bool,
     pub wrap_lines: bool,
     pub context_lines: usize,
@@ -111,17 +111,24 @@ impl App {
             .then(|| repository.commit_at(0))
             .transpose()?
             .flatten();
+        let branch_history = repository.branch_history();
         let mut app = Self {
             repository,
             groups,
             commit_offset: 0,
             selected_commit,
+            branch_history,
             items: Vec::new(),
             selected: 0,
+            patch: String::new(),
             diff: String::new(),
             file: String::new(),
             rendered_diff: Vec::new(),
             rendered_file: Vec::new(),
+            split_mode: SplitMode::Auto,
+            diff_rows: Vec::new(),
+            layout_text: None,
+            layout_width: 0,
             file_view: false,
             wrap_lines: false,
             context_lines: 3,
@@ -147,6 +154,7 @@ impl App {
     pub fn refresh(&mut self) -> Result<()> {
         self.groups = self.repository.changes()?;
         self.commit_offset = 0;
+        self.branch_history = self.repository.branch_history();
         self.selected_commit = self
             .groups
             .iter()
@@ -191,16 +199,6 @@ impl App {
                     self.rebuild_tree();
                     tree_changed = true;
                 }
-                TreeItem::Folder { key, .. } => {
-                    let key = key.clone();
-                    if self.expanded.contains(&key) {
-                        self.expanded.remove(&key);
-                    } else {
-                        self.expanded.insert(key);
-                    }
-                    self.rebuild_tree();
-                    tree_changed = true;
-                }
                 TreeItem::File { .. } => {}
             }
         }
@@ -217,11 +215,6 @@ impl App {
             match item {
                 TreeItem::Group { label, .. } => {
                     self.expanded.insert(label.clone());
-                    self.rebuild_tree();
-                    tree_changed = true;
-                }
-                TreeItem::Folder { key, .. } => {
-                    self.expanded.remove(key);
                     self.rebuild_tree();
                     tree_changed = true;
                 }
@@ -248,6 +241,12 @@ impl App {
     }
 
     pub fn next_commit(&mut self) -> Result<()> {
+        let Some(_) = self.selected_commit else {
+            return Ok(());
+        };
+        if self.commit_offset == 0 {
+            return self.return_to_worktree();
+        }
         self.select_commit(self.commit_offset.saturating_sub(1))
     }
 
@@ -257,11 +256,29 @@ impl App {
             |commit| {
                 let short = &commit.revision[..commit.revision.len().min(8)];
                 format!(
-                    " {short} {subject} · + newer · - older ",
+                    " {label} · {short} {subject} · + newer · - older ",
+                    label = self.commit_view_label(),
                     subject = commit.subject
                 )
             },
         )
+    }
+
+    pub fn commit_view_label(&self) -> String {
+        let relative = if self.commit_offset == 0 {
+            "HEAD".to_owned()
+        } else {
+            format!("HEAD~{}", self.commit_offset)
+        };
+        match &self.branch_history {
+            Some(history) if self.commit_offset < history.commit_count => format!(
+                "{relative} · {}/{} commits since {}",
+                history.commit_count - self.commit_offset,
+                history.commit_count,
+                history.upstream
+            ),
+            _ => relative,
+        }
     }
 
     fn select_commit(&mut self, offset: usize) -> Result<()> {
@@ -271,6 +288,18 @@ impl App {
         self.groups = self.repository.changes_for_commit(&commit)?;
         self.commit_offset = offset;
         self.selected_commit = Some(commit);
+        self.rebuild_tree();
+        self.selected = 0;
+        self.diff_scroll = 0;
+        self.diff_cursor = 0;
+        self.selected_hunk = 0;
+        self.refresh_diff()
+    }
+
+    fn return_to_worktree(&mut self) -> Result<()> {
+        self.groups = self.repository.changes()?;
+        self.commit_offset = 0;
+        self.selected_commit = None;
         self.rebuild_tree();
         self.selected = 0;
         self.diff_scroll = 0;
@@ -340,12 +369,77 @@ impl App {
                 .copied()
                 .unwrap_or(0) as u16
         } else {
-            hunk_line_numbers(&self.diff)
+            let line = hunk_line_numbers(&self.diff)
                 .get(self.selected_hunk)
                 .copied()
-                .unwrap_or(0) as u16
+                .unwrap_or(0);
+            to_row(self.row_for_line(line))
         };
         self.keep_diff_cursor_visible();
+    }
+
+    /// Lay the diff out for a pane `width` columns wide. Cheap, and only
+    /// needed when the diff, the width or the split mode changes.
+    pub fn relayout(&mut self, width: usize) {
+        self.layout_width = width;
+        let mode = if width == 0 {
+            SplitMode::Unified
+        } else {
+            self.split_mode
+        };
+        self.diff_rows = layout::diff_rows(&self.diff, width, mode);
+        let reshaped = self
+            .diff_rows
+            .iter()
+            .any(|row| !matches!(row, Row::Full(_)));
+        self.layout_text =
+            reshaped.then(|| layout::display_text(&self.diff, &self.diff_rows, width));
+    }
+
+    pub(crate) fn layout_width(&self) -> usize {
+        self.layout_width
+    }
+
+    /// Whether any diff lines currently share a display row.
+    pub(crate) fn split_active(&self) -> bool {
+        self.layout_text.is_some()
+    }
+
+    /// `s`: auto, unified, split, round again; the cursor stays on its line.
+    pub fn cycle_split_mode(&mut self) {
+        self.split_mode = self.split_mode.next();
+        self.relayout_keeping_cursor(self.layout_width);
+    }
+
+    /// Called on every draw; only a new pane width changes the layout.
+    pub(crate) fn fit_to_width(&mut self, width: usize) {
+        if width != self.layout_width {
+            self.relayout_keeping_cursor(width);
+        }
+    }
+
+    fn relayout_keeping_cursor(&mut self, width: usize) {
+        let line = self.line_for_row(usize::from(self.diff_cursor));
+        self.relayout(width);
+        if !self.file_view {
+            self.diff_cursor = to_row(self.row_for_line(line));
+            self.keep_diff_cursor_visible();
+        }
+    }
+
+    /// Display row of diff line `line`; rows are lines when nothing is split.
+    fn row_for_line(&self, line: usize) -> usize {
+        match self.layout_text {
+            Some(_) => layout::row_of_line(&self.diff_rows, line).unwrap_or(line),
+            None => line,
+        }
+    }
+
+    fn line_for_row(&self, row: usize) -> usize {
+        match self.layout_text {
+            Some(_) => layout::line_of_row(&self.diff_rows, row).unwrap_or(row),
+            None => row,
+        }
     }
 
     pub fn toggle_line_wrapping(&mut self) {
@@ -368,11 +462,8 @@ impl App {
             return Ok(());
         }
         let cursor_screen_row = self.diff_cursor.saturating_sub(self.diff_scroll);
-        let anchor = self
-            .diff
-            .lines()
-            .nth(usize::from(self.diff_cursor))
-            .map(str::to_owned);
+        let cursor_line = self.line_for_row(usize::from(self.diff_cursor));
+        let anchor = self.diff.lines().nth(cursor_line).map(str::to_owned);
         self.context_lines = context;
         self.refresh_diff()?;
         if let Some(anchor) = anchor
@@ -381,10 +472,10 @@ impl App {
                 .lines()
                 .enumerate()
                 .filter(|(_, line)| *line == anchor)
-                .min_by_key(|(index, _)| index.abs_diff(usize::from(self.diff_cursor)))
+                .min_by_key(|(index, _)| index.abs_diff(cursor_line))
                 .map(|(index, _)| index)
         {
-            self.diff_cursor = index.min(usize::from(u16::MAX)) as u16;
+            self.diff_cursor = to_row(self.row_for_line(index));
             self.diff_scroll = self.diff_cursor.saturating_sub(cursor_screen_row);
             self.keep_diff_cursor_visible();
         }
@@ -409,6 +500,23 @@ impl App {
 
     pub fn resizing_split(&self) -> bool {
         self.resizing_split
+    }
+
+    /// Width of the file pane: the dragged percentage of the terminal, but
+    /// never wider than its longest row needs, so the diff gets the rest.
+    pub fn tree_width(&self, terminal_width: u16) -> u16 {
+        let dragged = terminal_width.saturating_mul(self.tree_width_percent) / 100;
+        let longest = self
+            .items
+            .iter()
+            .map(|item| item.depth() * 2 + 2 + item.label().width())
+            .max()
+            .unwrap_or(0);
+        // Two border columns, plus two of air after the longest name so it
+        // does not touch the divider.
+        let chrome = 4;
+        let content = u16::try_from(longest + chrome).unwrap_or(u16::MAX);
+        content.max(MIN_TREE_WIDTH).min(dragged)
     }
 
     fn resize_split(&mut self, column: u16, terminal_width: u16) {
@@ -438,11 +546,17 @@ impl App {
         viewport_width: u16,
     ) -> Option<String> {
         self.update_copy_selection(visual_row, column, viewport_width);
+        let anchor = self.copy_anchor?;
         let (start, end) = match (self.copy_anchor.take(), self.copy_cursor.take()) {
             (Some(first), Some(second)) if first <= second => (first, second),
             (Some(first), Some(second)) => (second, first),
             _ => return None,
         };
+        if !self.file_view
+            && let Some(text) = self.split_copy(anchor, start, end)
+        {
+            return Some(text).filter(|text| !text.is_empty());
+        }
         let lines = self.displayed_contents().split('\n').collect::<Vec<_>>();
         let first_line = lines.get(start.line)?;
         let last_line = lines.get(end.line)?;
@@ -465,11 +579,65 @@ impl App {
         Some(copied.join("\n"))
     }
 
-    fn displayed_contents(&self) -> &str {
+    /// Copy across split rows: the side the drag started on (left = old,
+    /// right = new) supplies whole lines from each split row; full rows are
+    /// cut at the selection ends as usual. `None` when no split row is
+    /// selected, so the plain path handles it.
+    fn split_copy(&self, anchor: CopyPoint, start: CopyPoint, end: CopyPoint) -> Option<String> {
+        let display = self.layout_text.as_deref()?;
+        let selected = |row: usize| self.diff_rows.get(row);
+        let any_split =
+            (start.line..=end.line).any(|row| matches!(selected(row), Some(Row::Split { .. })));
+        if !any_split {
+            return None;
+        }
+        let anchor_text = display.split('\n').nth(anchor.line).unwrap_or("");
+        let anchor_column = anchor_text
+            .get(..anchor.byte)
+            .unwrap_or(anchor_text)
+            .width();
+        let new_side = anchor_column > half_widths(self.layout_width).0;
+        let lines: Vec<&str> = self.diff.lines().collect();
+        let mut copied = Vec::with_capacity(end.line - start.line + 1);
+        for row in start.line..=end.line {
+            match selected(row) {
+                Some(Row::Split { old, new }) => {
+                    if let Some(index) = if new_side { *new } else { *old } {
+                        copied.push(lines[index].to_owned());
+                    }
+                }
+                Some(Row::Full(index) | Row::Merged { shown: index, .. }) => {
+                    let text = lines[*index];
+                    let from = if row == start.line { start.byte } else { 0 };
+                    let to = if row == end.line {
+                        end.byte
+                    } else {
+                        text.len()
+                    };
+                    copied.push(text.get(from..to).unwrap_or_default().to_owned());
+                }
+                None => {}
+            }
+        }
+        Some(copied.join("\n"))
+    }
+
+    /// The in-progress mouse selection as ordered `(line, byte)` ends, for painting.
+    pub fn copy_selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (anchor, cursor) = (self.copy_anchor?, self.copy_cursor?);
+        let (start, end) = if anchor <= cursor {
+            (anchor, cursor)
+        } else {
+            (cursor, anchor)
+        };
+        Some(((start.line, start.byte), (end.line, end.byte)))
+    }
+
+    pub(crate) fn displayed_contents(&self) -> &str {
         if self.file_view {
             &self.file
         } else {
-            &self.diff
+            self.layout_text.as_deref().unwrap_or(&self.diff)
         }
     }
 
@@ -477,6 +645,7 @@ impl App {
         let target_row = usize::from(self.diff_scroll) + usize::from(visual_row);
         let width = usize::from(viewport_width).max(1);
         let mut current_row = 0;
+        let mut last = CopyPoint { line: 0, byte: 0 };
         for (line, text) in self.displayed_contents().split('\n').enumerate() {
             let rows = if self.wrap_lines {
                 UnicodeWidthStr::width(text).max(1).div_ceil(width)
@@ -495,8 +664,13 @@ impl App {
                 });
             }
             current_row += rows;
+            last = CopyPoint {
+                line,
+                byte: text.len(),
+            };
         }
-        None
+        // Releasing below the text selects through to its end.
+        Some(last)
     }
 
     fn keep_diff_cursor_visible(&mut self) {
@@ -519,10 +693,7 @@ impl App {
     }
 
     pub fn selected_is_container(&self) -> bool {
-        matches!(
-            self.items.get(self.selected),
-            Some(TreeItem::Group { .. } | TreeItem::Folder { .. })
-        )
+        matches!(self.items.get(self.selected), Some(TreeItem::Group { .. }))
     }
 
     pub fn next_hunk(&mut self) {
@@ -597,7 +768,7 @@ impl App {
         if change.kind != required_kind {
             return Ok(());
         }
-        let patch = hunk_patch(&self.diff, self.selected_hunk)
+        let patch = hunk_patch(&self.patch, self.selected_hunk)
             .context("the selected change has no text hunk")?;
         self.repository
             .apply_hunk(&patch, required_kind == ChangeKind::Staged)?;
@@ -635,21 +806,25 @@ impl App {
                             .unwrap_or_else(|error| error.to_string()),
                     )
                 };
-                self.diff = diff;
-                self.file = file;
+                self.diff = expand_tabs(&diff);
+                self.file = expand_tabs(&file);
+                self.patch = diff;
             }
             None if self.items.is_empty() => {
                 self.diff = "No changed files.\n\nMake a Git change, stage a file, or commit one to review it here.".to_owned();
                 self.file.clear();
+                self.patch.clear();
             }
             None => {
                 self.diff = "Select a file to inspect its diff.".to_owned();
                 self.file.clear();
+                self.patch.clear();
             }
         };
         let extension = self.selected_extension().map(str::to_owned);
         self.rendered_diff = render::highlighted_diff(&self.diff, extension.as_deref());
         self.rendered_file.clear();
+        self.relayout(self.layout_width);
         Ok(())
     }
 
@@ -672,9 +847,11 @@ impl App {
                 .get(self.selected_hunk)
                 .copied()
         } else {
-            patch_hunks.get(self.selected_hunk).copied()
+            patch_hunks
+                .get(self.selected_hunk)
+                .map(|&line| self.row_for_line(line))
         };
-        self.diff_cursor = line.unwrap_or(0).min(usize::from(u16::MAX)) as u16;
+        self.diff_cursor = to_row(line.unwrap_or(0));
         self.keep_diff_cursor_visible();
     }
 
@@ -682,25 +859,13 @@ impl App {
         let Some(item) = self.items.get(self.selected) else {
             return Vec::new();
         };
-        let key = match item {
-            TreeItem::Group { label, .. } => label.as_str(),
-            TreeItem::Folder { key, .. } => key.as_str(),
-            TreeItem::File { .. } => return Vec::new(),
+        let TreeItem::Group { label, .. } = item else {
+            return Vec::new();
         };
-        let (group_label, relative_path) = key.split_once('/').unwrap_or((key, ""));
         self.groups
             .iter()
-            .find(|group| group.kind.label() == group_label)
-            .map(|group| {
-                let mut changes = Vec::new();
-                collect_changes(&group.root, &mut changes);
-                changes
-                    .into_iter()
-                    .filter(|change| {
-                        relative_path.is_empty() || change.path.starts_with(relative_path)
-                    })
-                    .collect()
-            })
+            .find(|group| group.kind.label() == label)
+            .map(|group| group.changes.clone())
             .unwrap_or_default()
     }
 
@@ -708,37 +873,25 @@ impl App {
         self.items.clear();
         let groups = self.groups.clone();
         for group in groups {
-            let group_key = group.kind.label().to_owned();
+            let group_key =
+                if group.kind == ChangeKind::LastCommit && self.selected_commit.is_some() {
+                    self.commit_view_label()
+                } else {
+                    group.kind.label().to_owned()
+                };
             let group_expanded = !self.expanded.contains(&group_key);
             self.items.push(TreeItem::Group {
-                label: group.kind.label().to_owned(),
+                label: group_key.clone(),
                 expanded: group_expanded,
             });
             if group_expanded {
-                self.flatten_folder(&group.root, 1, &group_key);
+                self.items.extend(
+                    group
+                        .changes
+                        .into_iter()
+                        .map(|change| TreeItem::File { change }),
+                );
             }
-        }
-    }
-
-    fn flatten_folder(&mut self, folder: &Folder, depth: usize, prefix: &str) {
-        for (name, child) in &folder.folders {
-            let key = format!("{prefix}/{name}");
-            let expanded = self.expanded.contains(&key);
-            self.items.push(TreeItem::Folder {
-                label: name.clone(),
-                expanded,
-                depth,
-                key: key.clone(),
-            });
-            if expanded {
-                self.flatten_folder(child, depth + 1, &key);
-            }
-        }
-        for change in &folder.changes {
-            self.items.push(TreeItem::File {
-                change: change.clone(),
-                depth,
-            });
         }
     }
 
@@ -747,11 +900,9 @@ impl App {
     }
 }
 
-fn collect_changes(folder: &Folder, changes: &mut Vec<Change>) {
-    changes.extend(folder.changes.iter().cloned());
-    for folder in folder.folders.values() {
-        collect_changes(folder, changes);
-    }
+/// A row index as the `u16` the cursor is kept in.
+fn to_row(index: usize) -> u16 {
+    u16::try_from(index).unwrap_or(u16::MAX)
 }
 
 pub fn hunk_line_numbers(diff: &str) -> Vec<usize> {
@@ -818,9 +969,9 @@ fn byte_at_terminal_column(text: &str, target_column: usize) -> usize {
 mod tests {
     use super::*;
     use crate::git::ChangeKind;
-    use std::{collections::BTreeMap, process::Command};
+    use std::process::Command;
 
-    fn app_with_a_collapsed_folder() -> (App, tempfile::TempDir) {
+    fn app_with_a_staged_file() -> (App, tempfile::TempDir) {
         let directory = tempfile::tempdir().unwrap();
         assert!(
             Command::new("git")
@@ -833,31 +984,28 @@ mod tests {
         let child_change = Change {
             path: "src/lib.rs".into(),
             kind: ChangeKind::Staged,
-        };
-        let child = Folder {
-            name: "src".into(),
-            folders: BTreeMap::new(),
-            changes: vec![child_change],
-        };
-        let root = Folder {
-            name: "STAGED".into(),
-            folders: BTreeMap::from([("src".into(), child)]),
-            changes: Vec::new(),
+            status: 'A',
         };
         let mut app = App {
             repository: Repository::open(directory.path()).unwrap(),
             groups: vec![ChangeGroup {
                 kind: ChangeKind::Staged,
-                root,
+                changes: vec![child_change],
             }],
             commit_offset: 0,
             selected_commit: None,
+            branch_history: None,
             items: Vec::new(),
             selected: 1,
+            patch: String::new(),
             diff: String::new(),
             file: String::new(),
             rendered_diff: Vec::new(),
             rendered_file: Vec::new(),
+            split_mode: SplitMode::Auto,
+            diff_rows: Vec::new(),
+            layout_text: None,
+            layout_width: 0,
             file_view: false,
             wrap_lines: false,
             context_lines: 3,
@@ -880,16 +1028,16 @@ mod tests {
     }
 
     #[test]
-    fn tree_items_expose_file_names_and_depth() {
+    fn file_items_are_labelled_with_their_relative_path() {
         let item = TreeItem::File {
             change: Change {
                 path: "src/lib.rs".into(),
                 kind: ChangeKind::Staged,
+                status: 'A',
             },
-            depth: 2,
         };
-        assert_eq!(item.label(), "lib.rs");
-        assert_eq!(item.depth(), 2);
+        assert_eq!(item.label(), "src/lib.rs");
+        assert_eq!(item.depth(), 1);
     }
 
     #[test]
@@ -903,16 +1051,15 @@ mod tests {
     }
 
     #[test]
-    fn enter_expands_a_folder_and_reveals_its_indented_children() {
-        let (mut app, _directory) = app_with_a_collapsed_folder();
+    fn files_are_listed_flat_under_their_group() {
+        let (app, _directory) = app_with_a_staged_file();
         assert_eq!(app.items.len(), 2);
-        app.toggle_selected().unwrap();
-        assert!(matches!(app.items[2], TreeItem::File { depth: 2, .. }));
+        assert!(matches!(&app.items[1], TreeItem::File { change } if change.path == *"src/lib.rs"));
     }
 
     #[test]
     fn pane_focus_can_switch_between_tree_and_diff() {
-        let (mut app, _directory) = app_with_a_collapsed_folder();
+        let (mut app, _directory) = app_with_a_staged_file();
         app.focus_diff();
         assert_eq!(app.focused_pane, Pane::Diff);
         app.focus_tree();
@@ -921,7 +1068,7 @@ mod tests {
 
     #[test]
     fn line_wrapping_toggle_resets_the_visual_scroll_position() {
-        let (mut app, _directory) = app_with_a_collapsed_folder();
+        let (mut app, _directory) = app_with_a_staged_file();
         app.diff_scroll = 12;
         app.toggle_line_wrapping();
         assert!(app.wrap_lines);
@@ -932,7 +1079,7 @@ mod tests {
 
     #[test]
     fn diff_scrolling_stops_at_the_visible_content_boundaries() {
-        let (mut app, _directory) = app_with_a_collapsed_folder();
+        let (mut app, _directory) = app_with_a_staged_file();
         app.set_diff_viewport(2, 2);
         app.scroll_diff_down();
         assert_eq!(app.diff_cursor, 1);
@@ -956,8 +1103,23 @@ mod tests {
     }
 
     #[test]
+    fn tree_pane_is_no_wider_than_its_longest_row() {
+        let (mut app, _directory) = app_with_a_staged_file();
+        // "  A src/lib.rs" is 14 columns; the pane floor wins at any width.
+        assert_eq!(app.tree_width(200), MIN_TREE_WIDTH);
+        let long = "src/some/deeply/nested/module_name.rs";
+        app.groups[0].changes[0].path = long.into();
+        app.rebuild_tree();
+        // row = 2 indent + 2 marker + 37 path, plus 2 border columns and
+        // 2 columns of breathing room after the longest name
+        assert_eq!(app.tree_width(200), 45);
+        // The dragged percentage still caps it on a narrow terminal.
+        assert_eq!(app.tree_width(100), 31);
+    }
+
+    #[test]
     fn panel_split_resize_is_clamped_to_usable_widths() {
-        let (mut app, _directory) = app_with_a_collapsed_folder();
+        let (mut app, _directory) = app_with_a_staged_file();
         app.begin_split_resize(1, 100);
         assert_eq!(app.tree_width_percent, 15);
         app.update_split_resize(99, 100);
@@ -969,7 +1131,7 @@ mod tests {
 
     #[test]
     fn copy_selection_extracts_displayed_text() {
-        let (mut app, _directory) = app_with_a_collapsed_folder();
+        let (mut app, _directory) = app_with_a_staged_file();
         app.diff = "alpha\nbeta".to_owned();
         app.begin_copy_selection(0, 1, 20);
         let copied = app.finish_copy_selection(1, 2, 20);
@@ -977,8 +1139,86 @@ mod tests {
     }
 
     #[test]
+    fn copy_selection_is_exposed_while_dragging_and_cleared_on_release() {
+        let (mut app, _directory) = app_with_a_staged_file();
+        app.diff = "alpha\nbeta".to_owned();
+        assert_eq!(app.copy_selection(), None);
+        app.begin_copy_selection(1, 2, 20);
+        app.update_copy_selection(0, 1, 20);
+        assert_eq!(app.copy_selection(), Some(((0, 1), (1, 2))));
+        app.finish_copy_selection(0, 1, 20);
+        assert_eq!(app.copy_selection(), None);
+    }
+
+    #[test]
+    fn tab_indentation_is_shown_as_spaces_but_patched_with_tabs() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        assert!(
+            Command::new("git")
+                .current_dir(path)
+                .arg("init")
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(
+            path.join("main.go"),
+            "func main() {\n\tif x {\n\t\tfoo()\n\t}\n}\n",
+        )
+        .unwrap();
+        let mut app = App::open(Some(path.into())).unwrap();
+        app.select_next().unwrap();
+        app.force_preview().unwrap();
+        assert!(app.diff.contains("+       foo()\n"), "{}", app.diff);
+        assert!(app.file.contains("\n        foo()\n"), "{}", app.file);
+        assert!(hunk_patch(&app.patch, 0).unwrap().contains("+\t\tfoo()\n"));
+    }
+
+    const SPLIT_DIFF: &str =
+        "@@ -1,3 +1,3 @@\n ctx\n-old one\n-old two\n+new one\n+new two\n tail\n@@ -9 +9 @@\n-x\n+y";
+
+    #[test]
+    fn hunk_jumps_land_on_display_rows_when_blocks_are_split() {
+        let (mut app, _directory) = app_with_a_staged_file();
+        app.diff = SPLIT_DIFF.to_owned();
+        app.relayout(41);
+        app.set_diff_viewport(100, 40);
+        app.next_hunk();
+        // The second header is diff line 7, but the two split rows above it
+        // each carry two lines, so it is display row 5.
+        assert_eq!(app.diff_cursor, 5);
+        app.cycle_split_mode();
+        assert_eq!(app.split_mode, SplitMode::Unified);
+        assert_eq!(app.diff_cursor, 7, "the cursor stays on the same line");
+    }
+
+    #[test]
+    fn copying_from_the_right_half_of_split_rows_takes_the_new_side() {
+        let (mut app, _directory) = app_with_a_staged_file();
+        app.diff = SPLIT_DIFF.to_owned();
+        app.relayout(41);
+        app.set_diff_viewport(100, 40);
+        app.begin_copy_selection(2, 25, 41);
+        let copied = app.finish_copy_selection(3, 30, 41);
+        assert_eq!(copied.as_deref(), Some("+new one\n+new two"));
+        app.begin_copy_selection(2, 3, 41);
+        let copied = app.finish_copy_selection(3, 3, 41);
+        assert_eq!(copied.as_deref(), Some("-old one\n-old two"));
+    }
+
+    #[test]
+    fn releasing_below_the_content_selects_to_the_end_of_the_text() {
+        let (mut app, _directory) = app_with_a_staged_file();
+        app.diff = "alpha\nbeta".to_owned();
+        app.begin_copy_selection(0, 0, 20);
+        let copied = app.finish_copy_selection(99, 0, 20);
+        assert_eq!(copied.as_deref(), Some("alpha\nbeta"));
+    }
+
+    #[test]
     fn status_groups_open_and_close_with_enter() {
-        let (mut app, _directory) = app_with_a_collapsed_folder();
+        let (mut app, _directory) = app_with_a_staged_file();
         app.selected = 0;
         app.toggle_selected().unwrap();
         assert_eq!(app.items.len(), 1);
@@ -998,7 +1238,7 @@ mod tests {
     }
 
     #[test]
-    fn down_selects_an_untracked_file_after_its_directory_is_opened() {
+    fn down_selects_an_untracked_file_inside_a_directory() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
         assert!(
@@ -1013,21 +1253,10 @@ mod tests {
         std::fs::write(path.join("src/Main.lean"), "#check Nat\n").unwrap();
         let mut app = App::open(Some(path.into())).unwrap();
         app.select_next().unwrap();
-        assert!(matches!(app.items[app.selected], TreeItem::Folder { .. }));
-        app.toggle_selected().unwrap();
-        app.select_next().unwrap();
         assert!(matches!(
             app.items[app.selected],
             TreeItem::File { ref change, .. } if change.path == *"src/Main.lean"
         ));
-    }
-
-    #[test]
-    fn down_does_not_open_a_collapsed_directory() {
-        let (mut app, _directory) = app_with_a_collapsed_folder();
-        app.select_next().unwrap();
-        assert_eq!(app.items.len(), 2);
-        assert!(matches!(app.items[app.selected], TreeItem::Folder { .. }));
     }
 
     #[test]

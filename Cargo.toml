@@ -22,4 +22,9 @@ tree-sitter-typescript = "0.23"
 unicode-width = "0.2"
 
 [dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 tempfile = "3.13"
+
+[[bench]]
+name = "render"
+harness = false
