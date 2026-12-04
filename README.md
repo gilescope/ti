@@ -66,3 +66,12 @@ Inputs are synthetic and deterministic. `highlighted_diff/rs` is a ladder over
 line counts: read its intercept as the per-call cost and its slope as the
 per-line cost. `open/fixture` is warm-cache startup (git subprocesses included);
 measure a cold start by hand with `GIT_TRACE_PERFORMANCE=<file> ti`.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in this crate by you, as defined in the Apache-2.0 license, shall
+be dual licensed as above, without any additional terms or conditions.
