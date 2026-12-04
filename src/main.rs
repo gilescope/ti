@@ -6,6 +6,8 @@ use crossterm::{
     },
     execute, terminal,
 };
+#[cfg(target_os = "macos")]
+use std::process::{Command, Stdio};
 use std::{env, io, time::Duration};
 use ti::{
     app::{App, Pane},
@@ -47,7 +49,7 @@ fn run_loop(app: &mut App, terminal: &mut ratatui::DefaultTerminal) -> Result<()
 
 fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
     let (terminal_width, terminal_height) = terminal::size()?;
-    let diff_start = terminal_width.saturating_mul(app.tree_width_percent) / 100;
+    let diff_start = app.tree_width(terminal_width);
     let on_divider = mouse.column.abs_diff(diff_start) <= 1;
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) if on_divider => {
@@ -64,13 +66,16 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
         }
         _ => {}
     }
-    if mouse.column <= diff_start
-        || mouse.row == 0
-        || mouse.row >= terminal_height.saturating_sub(1)
-    {
+    let in_pane =
+        mouse.column > diff_start && mouse.row > 0 && mouse.row < terminal_height.saturating_sub(1);
+    // A release outside the pane still ends the drag, clamped to the pane's edge.
+    let releasing = matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left));
+    if !in_pane && !releasing {
         return Ok(());
     }
-    app.focus_diff();
+    if in_pane {
+        app.focus_diff();
+    }
     let content_column = mouse.column.saturating_sub(diff_start + 1);
     let content_row = mouse.row.saturating_sub(1);
     let viewport_width = terminal_width.saturating_sub(diff_start + 2);
@@ -102,6 +107,15 @@ fn copy_to_clipboard(text: &str) -> Result<()> {
     // OSC 52 is terminal-native and does not require a platform clipboard dependency.
     write!(stdout, "\x1b]52;c;{encoded}\x07")?;
     stdout.flush()?;
+    // Terminals that drop OSC 52 (Terminal.app, some tmux setups) still get the
+    // system clipboard; a missing `pbcopy` is not an error.
+    #[cfg(target_os = "macos")]
+    if let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
+        if let Some(stdin) = child.stdin.as_mut() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
+    }
     Ok(())
 }
 
@@ -176,6 +190,7 @@ fn handle_diff_key(app: &mut App, key: KeyCode) -> Result<()> {
             app.toggle_file_view();
         }
         KeyCode::Char('w') => app.toggle_line_wrapping(),
+        KeyCode::Char('s') => app.cycle_split_mode(),
         KeyCode::Char('+') | KeyCode::Char('=') => app.increase_context()?,
         KeyCode::Char('-') => app.decrease_context()?,
         KeyCode::Char('[') => app.previous_hunk(),
