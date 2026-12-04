@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 anyhow = "1.0"
 crossterm = "0.29"
-gix = { version = "0.81", default-features = false, features = ["status", "index", "dirwalk", "excludes", "attributes", "revision", "blob-diff", "sha1", "max-control"] }
+gix = { version = "0.83", default-features = false, features = ["status", "index", "dirwalk", "excludes", "attributes", "revision", "blob-diff", "sha1", "max-control"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 similar = { version = "2.7", features = ["inline"] }
 tree-sitter = "0.25"
