@@ -75,8 +75,8 @@ pub fn smallest_unified_diff(
             .algorithm(algorithm)
             .timeout(timeout)
             .diff_lines(old, new);
-        let old_lines = diff.old_slices();
-        let new_lines = diff.new_slices();
+        let old_lines: &[&str] = &diff.iter_old_slices().collect::<Vec<_>>();
+        let new_lines: &[&str] = &diff.iter_new_slices().collect::<Vec<_>>();
         let mut old_changed = vec![false; old_lines.len()];
         let mut new_changed = vec![false; new_lines.len()];
         for op in diff.ops() {
