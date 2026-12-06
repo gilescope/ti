@@ -1009,8 +1009,8 @@ pub(crate) fn intraline_change_ranges(
     // punctuation (for example Rust argument lists), which otherwise paint a
     // shifted region rather than the inserted argument.
     let (old_tokens, new_tokens) = (tokens(old), tokens(new));
-    let mut changes: Vec<_> = TextDiff::configure()
-        .diff_slices(&old_tokens, &new_tokens)
+    let diff = TextDiff::configure().diff_slices(&old_tokens, &new_tokens);
+    let mut changes: Vec<_> = diff
         .iter_all_changes()
         .map(|change| (change.tag(), change.value()))
         .collect();
