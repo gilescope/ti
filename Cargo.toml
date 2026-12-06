@@ -8,15 +8,15 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 anyhow = "1.0"
 crossterm = "0.29"
-gix = { version = "0.83", default-features = false, features = ["status", "index", "dirwalk", "excludes", "attributes", "revision", "blob-diff", "sha1", "max-control"] }
+gix = { version = "0.91", default-features = false, features = ["status", "index", "dirwalk", "excludes", "attributes", "revision", "blob-diff", "sha1", "max-control"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
-similar = { version = "2.7", features = ["inline"] }
+similar = { version = "3.2", features = ["inline"] }
 tree-sitter = "0.25"
 tree-sitter-highlight = "0.25"
-tree-sitter-javascript = "0.23"
-tree-sitter-lean4 = "0.2.1"
+tree-sitter-javascript = "0.25"
+tree-sitter-lean4 = "0.3.0"
 tree-sitter-md-025 = "0.5.6"
-tree-sitter-rust = "0.23"
+tree-sitter-rust = "0.24"
 tree-sitter-toml-ng = "0.7"
 tree-sitter-typescript = "0.23"
 unicode-width = "0.2"
