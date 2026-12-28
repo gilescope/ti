@@ -1092,6 +1092,9 @@ pub(crate) fn intraline_change_ranges(
         .map(|change| (change.tag(), change.value()))
         .collect();
     slide_runs(&mut changes);
+    if !related(&changes) {
+        return (old_ranges, new_ranges);
+    }
     for (tag, value) in changes {
         let length = value.len();
         match tag {
@@ -1112,6 +1115,30 @@ pub(crate) fn intraline_change_ranges(
     }
     flush(&mut deleted, &mut inserted);
     (old_ranges, new_ranges)
+}
+
+/// Share of visible (non-whitespace) text two lines have in common below
+/// which they are a rewrite, not an edit, as delta's `max-line-distance`
+/// (default 0.6). Emphasising a rewrite marks only the stray spaces and
+/// punctuation the lines happen to share, which reads as noise.
+const MIN_LINE_SIMILARITY: f32 = 0.4;
+
+fn related(changes: &[(ChangeTag, &str)]) -> bool {
+    let visible = |text: &str| text.chars().filter(|c| !c.is_whitespace()).count();
+    let (mut shared, mut total) = (0, 0);
+    for &(tag, value) in changes {
+        let count = visible(value);
+        match tag {
+            // Counted once per side, so a fully shared line scores 1.
+            ChangeTag::Equal => {
+                shared += 2 * count;
+                total += 2 * count;
+            }
+            ChangeTag::Delete | ChangeTag::Insert => total += count,
+        }
+    }
+    // Lossy usize to f32 is fine: a ratio of line lengths.
+    total == 0 || shared as f32 >= MIN_LINE_SIMILARITY * total as f32
 }
 
 /// Word runs, whitespace runs and single punctuation characters, so `true,`
@@ -1451,6 +1478,22 @@ mod tests {
         let (old, new) = intraline_change_ranges("foo(a, bar)", "foo(a, bazaar)");
         assert_eq!(old, Vec::<Range<usize>>::new());
         assert_eq!(new, vec![9..12]);
+    }
+
+    #[test]
+    fn unrelated_lines_get_no_word_highlights() {
+        // Only `let`, `=`, `();` and the spaces are shared: emphasising the
+        // rest would claim the punctuation survived a rewrite.
+        let (old, new) = intraline_change_ranges(
+            "    let at = default_layout();",
+            "    let mut bad_k = raw.clone();",
+        );
+        assert_eq!(old, Vec::<Range<usize>>::new());
+        assert_eq!(new, Vec::<Range<usize>>::new());
+        // A rename keeps most of the line, so it still highlights.
+        let (old, new) = intraline_change_ranges("let x = compute(a);", "let y = compute(a);");
+        assert_eq!(old, vec![4..5]);
+        assert_eq!(new, vec![4..5]);
     }
 
     #[test]
