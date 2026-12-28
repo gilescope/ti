@@ -7,8 +7,8 @@ use crossterm::{
     execute, terminal,
 };
 #[cfg(target_os = "macos")]
-use std::process::{Command, Stdio};
-use std::{env, io, time::Duration};
+use std::process::Stdio;
+use std::{env, io, process::Command, time::Duration};
 use ti::{
     app::{App, Pane},
     render,
@@ -37,9 +37,12 @@ fn run_loop(app: &mut App, terminal: &mut ratatui::DefaultTerminal) -> Result<()
         if event::poll(Duration::from_millis(25))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    handle_key(app, key.code)?;
+                    match shell_out_for(key.code) {
+                        Some(command) => shell_out(terminal, app, command)?,
+                        None => handle_key(app, key.code)?,
+                    }
                 }
-                Event::Mouse(mouse) => handle_mouse(app, mouse)?,
+                Event::Mouse(mouse) => handle_mouse(app, mouse, terminal::size()?)?,
                 _ => {}
             }
         }
@@ -47,8 +50,69 @@ fn run_loop(app: &mut App, terminal: &mut ratatui::DefaultTerminal) -> Result<()
     Ok(())
 }
 
-fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
-    let (terminal_width, terminal_height) = terminal::size()?;
+/// A git command `ti` hands the whole terminal to, as tig's status view does
+/// for `C`: git's own editor, hooks, signing and credential prompts all work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellOut {
+    Commit,
+    Push,
+}
+
+impl ShellOut {
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Commit => &["commit"],
+            Self::Push => &["push"],
+        }
+    }
+
+    /// Whether to hold git's output on screen until Enter.
+    fn pauses(self, succeeded: bool) -> bool {
+        self == Self::Push || !succeeded
+    }
+}
+
+fn shell_out_for(key: KeyCode) -> Option<ShellOut> {
+    match key {
+        KeyCode::Char('C') => Some(ShellOut::Commit),
+        KeyCode::Char('P') => Some(ShellOut::Push),
+        _ => None,
+    }
+}
+
+fn shell_out(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    command: ShellOut,
+) -> Result<()> {
+    let _ = execute!(io::stdout(), DisableMouseCapture);
+    ratatui::restore();
+    let status = Command::new("git")
+        .args(command.args())
+        .current_dir(app.repository.root())
+        .status();
+    let succeeded = match &status {
+        Ok(status) => status.success(),
+        Err(error) => {
+            eprintln!(
+                "ti: could not run `git {}`: {error}",
+                command.args().join(" ")
+            );
+            false
+        }
+    };
+    if command.pauses(succeeded) {
+        println!("\nPress Enter to return to ti.");
+        io::stdin().read_line(&mut String::new())?;
+    }
+    *terminal = ratatui::init();
+    execute!(io::stdout(), EnableMouseCapture)?;
+    terminal.clear()?;
+    app.refresh()
+}
+
+fn handle_mouse(app: &mut App, mouse: MouseEvent, size: (u16, u16)) -> Result<()> {
+    let (terminal_width, terminal_height) = size;
     let diff_start = app.tree_width(terminal_width);
     let on_divider = mouse.column.abs_diff(diff_start) <= 1;
     match mouse.kind {
@@ -65,6 +129,9 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
             return Ok(());
         }
         _ => {}
+    }
+    if mouse.column < diff_start && mouse.row < terminal_height {
+        return handle_tree_mouse(app, mouse, terminal_height);
     }
     let in_pane =
         mouse.column > diff_start && mouse.row > 0 && mouse.row < terminal_height.saturating_sub(1);
@@ -97,6 +164,22 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
         }
         _ => {}
     }
+    Ok(())
+}
+
+/// The wheel steps the file list's highlight, as the arrow keys do; a click
+/// selects the row under the pointer.
+fn handle_tree_mouse(app: &mut App, mouse: MouseEvent, terminal_height: u16) -> Result<()> {
+    let viewport_height = usize::from(terminal_height.saturating_sub(2));
+    match mouse.kind {
+        MouseEventKind::ScrollDown => app.select_next()?,
+        MouseEventKind::ScrollUp => app.select_previous()?,
+        MouseEventKind::Down(MouseButton::Left) if mouse.row > 0 => {
+            app.click_tree_row(usize::from(mouse.row - 1), viewport_height)?
+        }
+        _ => return Ok(()),
+    }
+    app.focus_tree();
     Ok(())
 }
 
@@ -211,6 +294,77 @@ mod tests {
     fn q_requests_a_clean_exit() {
         // Input-loop integration is covered by App; this keeps the user-facing binding explicit.
         assert!(matches!(KeyCode::Char('q'), KeyCode::Char('q')));
+    }
+
+    fn mouse_at(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        }
+    }
+
+    fn wheel(kind: MouseEventKind, column: u16) -> MouseEvent {
+        mouse_at(kind, column, 2)
+    }
+
+    fn app_with_three_untracked_files() -> (App, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .current_dir(directory.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(init.success());
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(directory.path().join(name), "x\n").unwrap();
+        }
+        (App::open(Some(directory.path().into())).unwrap(), directory)
+    }
+
+    #[test]
+    fn the_wheel_over_the_file_list_moves_its_highlight() {
+        let (mut app, _directory) = app_with_three_untracked_files();
+        app.focus_diff();
+        let start = app.selected;
+        let size = (200, 40);
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollDown, 1), size).unwrap();
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollDown, 1), size).unwrap();
+        assert_eq!(app.focused_pane, Pane::Tree);
+        assert_eq!(app.selected, start + 2);
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollUp, 1), size).unwrap();
+        assert_eq!(app.selected, start + 1);
+    }
+
+    #[test]
+    fn clicking_a_row_in_the_file_list_selects_it() {
+        let (mut app, _directory) = app_with_three_untracked_files();
+        app.focus_diff();
+        let size = (200, 40);
+        // Row 0 is the border, so screen row 3 is the third item.
+        let click = mouse_at(MouseEventKind::Down(MouseButton::Left), 2, 3);
+        handle_mouse(&mut app, click, size).unwrap();
+        assert_eq!(app.focused_pane, Pane::Tree);
+        assert_eq!(app.selected, 2);
+        assert_eq!(app.items[2].label(), "b.txt");
+        // A click below the last item leaves the selection alone.
+        let below = mouse_at(MouseEventKind::Down(MouseButton::Left), 2, 30);
+        handle_mouse(&mut app, below, size).unwrap();
+        assert_eq!(app.selected, 2);
+    }
+
+    #[test]
+    fn capital_c_commits_and_capital_p_pushes() {
+        assert_eq!(shell_out_for(KeyCode::Char('C')), Some(ShellOut::Commit));
+        assert_eq!(shell_out_for(KeyCode::Char('P')), Some(ShellOut::Push));
+        assert_eq!(shell_out_for(KeyCode::Char('c')), None);
+        assert_eq!(ShellOut::Commit.args(), ["commit"]);
+        assert_eq!(ShellOut::Push.args(), ["push"]);
+        // The editor closing is answer enough; a failure or a push's output is not.
+        assert!(!ShellOut::Commit.pauses(true));
+        assert!(ShellOut::Commit.pauses(false));
+        assert!(ShellOut::Push.pauses(true));
     }
 
     #[test]

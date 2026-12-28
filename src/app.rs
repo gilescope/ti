@@ -19,8 +19,20 @@ const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(125);
 
 #[derive(Debug, Clone)]
 pub enum TreeItem {
-    Group { label: String, expanded: bool },
-    File { change: Change },
+    Group {
+        label: String,
+        expanded: bool,
+    },
+    /// A branch commit, `HEAD~offset`, listed after the worktree groups.
+    Commit {
+        offset: usize,
+        expanded: bool,
+    },
+    /// `commit` is the `HEAD~offset` of the commit row it sits under.
+    File {
+        change: Change,
+        commit: Option<usize>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,21 +51,22 @@ impl TreeItem {
     pub fn label(&self) -> &str {
         match self {
             Self::Group { label, .. } => label,
-            Self::File { change } => change.path.to_str().unwrap_or("<non-UTF-8 path>"),
+            Self::Commit { .. } => "",
+            Self::File { change, .. } => change.path.to_str().unwrap_or("<non-UTF-8 path>"),
         }
     }
 
     pub fn depth(&self) -> usize {
         match self {
-            Self::Group { .. } => 0,
+            Self::Group { .. } | Self::Commit { .. } => 0,
             Self::File { .. } => 1,
         }
     }
 
     pub fn change(&self) -> Option<&Change> {
         match self {
-            Self::File { change } => Some(change),
-            Self::Group { .. } => None,
+            Self::File { change, .. } => Some(change),
+            Self::Group { .. } | Self::Commit { .. } => None,
         }
     }
 }
@@ -65,6 +78,10 @@ pub struct App {
     commit_offset: usize,
     pub selected_commit: Option<Commit>,
     branch_history: Option<BranchHistory>,
+    /// Revisions of the commit rows shown unfolded.
+    expanded_commits: std::collections::BTreeSet<String>,
+    /// Each unfolded commit's files, read once per revision.
+    commit_files: std::collections::BTreeMap<String, Vec<Change>>,
     pub items: Vec<TreeItem>,
     pub selected: usize,
     /// The selected change's patch as Git produced it: the source of hunks for `git apply`.
@@ -84,6 +101,8 @@ pub struct App {
     layout_text: Option<String>,
     layout_width: usize,
     pub file_view: bool,
+    /// The right pane holds a commit message, not a patch.
+    pub message_view: bool,
     pub wrap_lines: bool,
     pub context_lines: usize,
     preview_due: Option<Instant>,
@@ -118,6 +137,8 @@ impl App {
             commit_offset: 0,
             selected_commit,
             branch_history,
+            expanded_commits: std::collections::BTreeSet::new(),
+            commit_files: std::collections::BTreeMap::new(),
             items: Vec::new(),
             selected: 0,
             patch: String::new(),
@@ -130,6 +151,7 @@ impl App {
             layout_text: None,
             layout_width: 0,
             file_view: false,
+            message_view: false,
             wrap_lines: false,
             context_lines: 3,
             preview_due: None,
@@ -146,6 +168,9 @@ impl App {
             copy_cursor: None,
             resizing_split: false,
         };
+        if !app.branch_commits().is_empty() {
+            app.selected_commit = None;
+        }
         app.rebuild_tree();
         app.refresh_diff()?;
         Ok(app)
@@ -162,6 +187,9 @@ impl App {
             .then(|| self.repository.commit_at(0))
             .transpose()?
             .flatten();
+        if !self.branch_commits().is_empty() {
+            self.selected_commit = None;
+        }
         self.rebuild_tree();
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
         self.diff_scroll = 0;
@@ -176,6 +204,27 @@ impl App {
             self.selected = (self.selected + 1).min(self.items.len() - 1);
         }
         self.schedule_preview();
+        Ok(())
+    }
+
+    /// The first item shown in a file list `viewport_height` rows tall: it
+    /// scrolls just enough to keep the selection on screen.
+    pub fn tree_first_visible(&self, viewport_height: usize) -> usize {
+        self.selected
+            .saturating_sub(viewport_height.max(1).saturating_sub(1))
+    }
+
+    /// Selects the item drawn on `row` of the file list's content; a row past
+    /// the last item changes nothing.
+    pub fn click_tree_row(&mut self, row: usize, viewport_height: usize) -> Result<()> {
+        if row >= viewport_height {
+            return Ok(());
+        }
+        let index = self.tree_first_visible(viewport_height) + row;
+        if index < self.items.len() && index != self.selected {
+            self.selected = index;
+            self.schedule_preview();
+        }
         Ok(())
     }
 
@@ -199,6 +248,10 @@ impl App {
                     self.rebuild_tree();
                     tree_changed = true;
                 }
+                &TreeItem::Commit { offset, .. } => {
+                    self.toggle_commit(offset)?;
+                    tree_changed = true;
+                }
                 TreeItem::File { .. } => {}
             }
         }
@@ -218,7 +271,14 @@ impl App {
                     self.rebuild_tree();
                     tree_changed = true;
                 }
-                TreeItem::File { .. } => {}
+                &TreeItem::Commit {
+                    offset,
+                    expanded: true,
+                } => {
+                    self.toggle_commit(offset)?;
+                    tree_changed = true;
+                }
+                TreeItem::Commit { .. } | TreeItem::File { .. } => {}
             }
         }
         if tree_changed {
@@ -226,6 +286,34 @@ impl App {
         } else {
             self.refresh_diff()
         }
+    }
+
+    /// Fold or unfold the commit row `HEAD~offset`, reading its files the
+    /// first time it opens.
+    fn toggle_commit(&mut self, offset: usize) -> Result<()> {
+        let Some(commit) = self.branch_commits().get(offset).map(|c| c.commit.clone()) else {
+            return Ok(());
+        };
+        if !self.expanded_commits.remove(&commit.revision) {
+            if !self.commit_files.contains_key(&commit.revision) {
+                let files = self
+                    .repository
+                    .changes_for_commit(&commit)?
+                    .into_iter()
+                    .flat_map(|group| group.changes)
+                    .collect();
+                self.commit_files.insert(commit.revision.clone(), files);
+            }
+            self.expanded_commits.insert(commit.revision);
+        }
+        self.rebuild_tree();
+        Ok(())
+    }
+
+    pub fn branch_commits(&self) -> &[crate::git::BranchCommit] {
+        self.branch_history
+            .as_ref()
+            .map_or(&[], |history| &history.commits)
     }
 
     pub fn focus_diff(&mut self) {
@@ -237,10 +325,29 @@ impl App {
     }
 
     pub fn previous_commit(&mut self) -> Result<()> {
+        if !self.branch_commits().is_empty() {
+            let older = (self.selected + 1..self.items.len())
+                .find(|&index| matches!(self.items[index], TreeItem::Commit { .. }));
+            return self.step_to_row(older);
+        }
         self.select_commit(self.commit_offset.saturating_add(1))
     }
 
+    fn step_to_row(&mut self, row: Option<usize>) -> Result<()> {
+        if let Some(row) = row {
+            self.selected = row;
+            self.schedule_preview();
+        }
+        Ok(())
+    }
+
     pub fn next_commit(&mut self) -> Result<()> {
+        if !self.branch_commits().is_empty() {
+            let newer = (0..self.selected)
+                .rev()
+                .find(|&index| matches!(self.items[index], TreeItem::Commit { .. }));
+            return self.step_to_row(newer);
+        }
         let Some(_) = self.selected_commit else {
             return Ok(());
         };
@@ -265,17 +372,25 @@ impl App {
     }
 
     pub fn commit_view_label(&self) -> String {
-        let relative = if self.commit_offset == 0 {
+        // A file under a commit row names that commit; otherwise `-`/`+` chose it.
+        let offset = match self.items.get(self.selected) {
+            Some(&TreeItem::File {
+                commit: Some(offset),
+                ..
+            }) => offset,
+            _ => self.commit_offset,
+        };
+        let relative = if offset == 0 {
             "HEAD".to_owned()
         } else {
-            format!("HEAD~{}", self.commit_offset)
+            format!("HEAD~{}", offset)
         };
         match &self.branch_history {
-            Some(history) if self.commit_offset < history.commit_count => format!(
+            Some(history) if offset < history.commits.len() => format!(
                 "{relative} · {}/{} commits since {}",
-                history.commit_count - self.commit_offset,
-                history.commit_count,
-                history.upstream
+                history.commits.len() - offset,
+                history.commits.len(),
+                history.base
             ),
             _ => relative,
         }
@@ -387,6 +502,11 @@ impl App {
         } else {
             self.split_mode
         };
+        if self.message_view {
+            self.diff_rows = (0..self.diff.lines().count()).map(Row::Full).collect();
+            self.layout_text = None;
+            return;
+        }
         self.diff_rows = layout::diff_rows(&self.diff, width, mode);
         let reshaped = self
             .diff_rows
@@ -510,6 +630,13 @@ impl App {
             .items
             .iter()
             .map(|item| item.depth() * 2 + 2 + item.label().width())
+            .chain(self.branch_history.iter().flat_map(|history| {
+                // Gutter and pointer, subject, " +a −r", " █": see `render::commit_list`.
+                history.commits.iter().map(|c| {
+                    let stats = format!(" +{} −{}", c.added, c.removed);
+                    3 + c.commit.subject.width() + stats.width() + 2
+                })
+            }))
             .max()
             .unwrap_or(0);
         // Two border columns, plus two of air after the longest name so it
@@ -737,6 +864,9 @@ impl App {
     }
 
     pub fn toggle_selected_tree_stage(&mut self) -> Result<()> {
+        if matches!(self.items.get(self.selected), Some(TreeItem::Commit { .. })) {
+            return Ok(());
+        }
         if let Some(change) = self.selected_change().cloned() {
             match change.kind {
                 ChangeKind::Unstaged | ChangeKind::Untracked => {
@@ -779,10 +909,34 @@ impl App {
     }
 
     fn refresh_diff(&mut self) -> Result<()> {
+        let branch_commit = |offset: usize| {
+            self.branch_commits()
+                .get(offset)
+                .map(|commit| commit.commit.clone())
+        };
+        let (message_of, file_commit) = match self.items.get(self.selected) {
+            Some(&TreeItem::Commit { offset, .. }) => (branch_commit(offset), None),
+            Some(&TreeItem::File {
+                commit: Some(offset),
+                ..
+            }) => (None, branch_commit(offset)),
+            _ => (None, None),
+        };
+        self.message_view = message_of.is_some();
+        if let Some(commit) = message_of {
+            self.diff = expand_tabs(&self.repository.commit_message(&commit)?);
+            self.file.clear();
+            self.patch.clear();
+            self.rendered_diff = render::highlighted_file(&self.diff, Some("md"));
+            self.rendered_file.clear();
+            self.relayout(self.layout_width);
+            return Ok(());
+        }
+        let file_commit = file_commit.or_else(|| self.selected_commit.clone());
         match self.selected_change().cloned() {
             Some(change) => {
                 let (diff, file) = if change.kind == ChangeKind::LastCommit {
-                    if let Some(commit) = &self.selected_commit {
+                    if let Some(commit) = &file_commit {
                         (
                             self.repository
                                 .diff_for_commit(&change, commit, self.context_lines)?,
@@ -871,8 +1025,13 @@ impl App {
 
     fn rebuild_tree(&mut self) {
         self.items.clear();
+        let on_branch = !self.branch_commits().is_empty();
         let groups = self.groups.clone();
-        for group in groups {
+        // On a branch its commit rows replace the LAST COMMIT group.
+        for group in groups
+            .into_iter()
+            .filter(|group| !(on_branch && group.kind == ChangeKind::LastCommit))
+        {
             let group_key =
                 if group.kind == ChangeKind::LastCommit && self.selected_commit.is_some() {
                     self.commit_view_label()
@@ -885,12 +1044,27 @@ impl App {
                 expanded: group_expanded,
             });
             if group_expanded {
-                self.items.extend(
-                    group
-                        .changes
-                        .into_iter()
-                        .map(|change| TreeItem::File { change }),
-                );
+                self.items
+                    .extend(group.changes.into_iter().map(|change| TreeItem::File {
+                        change,
+                        commit: None,
+                    }));
+            }
+        }
+        let commits: Vec<(usize, String)> = self
+            .branch_commits()
+            .iter()
+            .enumerate()
+            .map(|(offset, c)| (offset, c.commit.revision.clone()))
+            .collect();
+        for (offset, revision) in commits {
+            let expanded = self.expanded_commits.contains(&revision);
+            self.items.push(TreeItem::Commit { offset, expanded });
+            if let Some(files) = expanded.then(|| self.commit_files.get(&revision)).flatten() {
+                self.items.extend(files.iter().map(|change| TreeItem::File {
+                    change: change.clone(),
+                    commit: Some(offset),
+                }));
             }
         }
     }
@@ -971,6 +1145,181 @@ mod tests {
     use crate::git::ChangeKind;
     use std::process::Command;
 
+    /// A `feature` branch two commits ahead of a local `main`, with a staged
+    /// file in the worktree when `dirty`.
+    fn feature_branch_app(dirty: bool) -> (App, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(path)
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(path.join("README.md"), "base\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "base"]);
+        git(&["switch", "-q", "-c", "feature"]);
+        std::fs::write(path.join("a.txt"), "one\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "feat: first"]);
+        std::fs::write(path.join("a.txt"), "one\ntwo\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&[
+            "commit",
+            "-q",
+            "-m",
+            "fix: second\n\nWhy it matters.\n\n- a bullet, not a deletion",
+        ]);
+        if dirty {
+            std::fs::write(path.join("b.txt"), "staged\n").unwrap();
+            git(&["add", "b.txt"]);
+        }
+        (App::open(Some(path.into())).unwrap(), directory)
+    }
+
+    fn commit_rows(app: &App) -> Vec<usize> {
+        app.items
+            .iter()
+            .filter_map(|item| match item {
+                TreeItem::Commit { offset, .. } => Some(*offset),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Move the selection as the arrow keys do, then settle the preview.
+    fn select(app: &mut App, index: usize) {
+        app.selected = index;
+        app.schedule_preview();
+        app.force_preview().unwrap();
+    }
+
+    #[test]
+    fn branch_commits_follow_the_worktree_groups_newest_first() {
+        let (app, _directory) = feature_branch_app(true);
+        assert!(matches!(&app.items[0], TreeItem::Group { label, .. } if label == "STAGED"));
+        assert!(matches!(
+            &app.items[2],
+            TreeItem::Commit {
+                offset: 0,
+                expanded: false
+            }
+        ));
+        assert!(matches!(
+            &app.items[3],
+            TreeItem::Commit {
+                offset: 1,
+                expanded: false
+            }
+        ));
+        assert_eq!(app.items.len(), 4);
+    }
+
+    #[test]
+    fn a_clean_branch_lists_its_commits_instead_of_the_last_commit_group() {
+        let (app, _directory) = feature_branch_app(false);
+        assert_eq!(commit_rows(&app), [0, 1]);
+        assert!(
+            app.items
+                .iter()
+                .all(|item| !matches!(item, TreeItem::Group { .. }))
+        );
+    }
+
+    #[test]
+    fn a_selected_commit_shows_its_message_as_markdown() {
+        let (mut app, _directory) = feature_branch_app(true);
+        select(&mut app, 2);
+        assert!(app.message_view);
+        assert!(app.diff.starts_with("# fix: second\n"), "{:?}", app.diff);
+        assert!(app.diff.contains("Why it matters."));
+        assert!(app.diff_rows.iter().all(|row| matches!(row, Row::Full(_))));
+        let bullet = app
+            .rendered_diff
+            .iter()
+            .find(|line| line.spans.iter().any(|s| s.content.contains("a bullet")))
+            .unwrap();
+        assert!(
+            bullet.spans.iter().all(|s| s.style.bg.is_none()),
+            "a Markdown bullet is not a removed line"
+        );
+        select(&mut app, 1);
+        assert!(!app.message_view, "a file shows its diff again");
+    }
+
+    #[test]
+    fn expanding_a_commit_lists_its_files_and_shows_that_commits_diff() {
+        let (mut app, _directory) = feature_branch_app(true);
+        app.selected = 3;
+        app.toggle_selected().unwrap();
+        assert!(matches!(
+            &app.items[3],
+            TreeItem::Commit {
+                offset: 1,
+                expanded: true
+            }
+        ));
+        assert!(matches!(
+            &app.items[4],
+            TreeItem::File { change, commit: Some(1) } if change.path == *"a.txt"
+        ));
+        select(&mut app, 4);
+        assert!(app.diff.contains("+one"), "{}", app.diff);
+        assert!(
+            !app.diff.contains("+two"),
+            "the older commit's own diff: {}",
+            app.diff
+        );
+        assert_eq!(app.commit_view_label(), "HEAD~1 · 1/2 commits since main");
+        app.selected = 3;
+        app.toggle_selected().unwrap();
+        assert_eq!(app.items.len(), 4, "collapses again");
+    }
+
+    #[test]
+    fn staging_keys_leave_committed_items_alone() {
+        let (mut app, directory) = feature_branch_app(true);
+        app.selected = 2;
+        app.toggle_selected().unwrap();
+        for index in [2, 3] {
+            select(&mut app, index);
+            app.toggle_selected_tree_stage().unwrap();
+            app.toggle_selected_hunk_stage().unwrap();
+        }
+        let staged = Command::new("git")
+            .current_dir(directory.path())
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&staged.stdout), "b.txt\n");
+        assert_eq!(app.selected, 3, "the selection stays put");
+    }
+
+    #[test]
+    fn minus_and_plus_step_between_commit_rows() {
+        let (mut app, _directory) = feature_branch_app(true);
+        app.selected = 1;
+        app.previous_commit().unwrap();
+        assert_eq!(app.selected, 2);
+        app.previous_commit().unwrap();
+        assert_eq!(app.selected, 3);
+        app.previous_commit().unwrap();
+        assert_eq!(app.selected, 3, "stops at the oldest");
+        app.next_commit().unwrap();
+        assert_eq!(app.selected, 2);
+    }
+
     fn app_with_a_staged_file() -> (App, tempfile::TempDir) {
         let directory = tempfile::tempdir().unwrap();
         assert!(
@@ -995,6 +1344,8 @@ mod tests {
             commit_offset: 0,
             selected_commit: None,
             branch_history: None,
+            expanded_commits: std::collections::BTreeSet::new(),
+            commit_files: std::collections::BTreeMap::new(),
             items: Vec::new(),
             selected: 1,
             patch: String::new(),
@@ -1007,6 +1358,7 @@ mod tests {
             layout_text: None,
             layout_width: 0,
             file_view: false,
+            message_view: false,
             wrap_lines: false,
             context_lines: 3,
             preview_due: None,
@@ -1028,6 +1380,34 @@ mod tests {
     }
 
     #[test]
+    fn the_file_pane_widens_to_fit_commit_subjects() {
+        let (mut app, _directory) = app_with_a_staged_file();
+        let narrow = app.tree_width(300);
+        let subject = "docs: a commit subject long enough to need the room";
+        app.branch_history = Some(BranchHistory {
+            base: "origin/main".to_owned(),
+            commits: vec![crate::git::BranchCommit {
+                commit: Commit {
+                    revision: "0".repeat(40),
+                    subject: subject.to_owned(),
+                },
+                added: 12,
+                removed: 3,
+                pushed: false,
+            }],
+            behind: 0,
+        });
+        let wide = app.tree_width(300);
+        assert!(wide > narrow, "{wide} <= {narrow}");
+        // Border, gutter and pointer, subject, " +12 −3", " █".
+        assert!(usize::from(wide) >= 2 + 3 + subject.len() + 7 + 2, "{wide}");
+        assert!(
+            app.tree_width(100) <= 31,
+            "still capped by the dragged share"
+        );
+    }
+
+    #[test]
     fn file_items_are_labelled_with_their_relative_path() {
         let item = TreeItem::File {
             change: Change {
@@ -1035,6 +1415,7 @@ mod tests {
                 kind: ChangeKind::Staged,
                 status: 'A',
             },
+            commit: None,
         };
         assert_eq!(item.label(), "src/lib.rs");
         assert_eq!(item.depth(), 1);
@@ -1054,7 +1435,9 @@ mod tests {
     fn files_are_listed_flat_under_their_group() {
         let (app, _directory) = app_with_a_staged_file();
         assert_eq!(app.items.len(), 2);
-        assert!(matches!(&app.items[1], TreeItem::File { change } if change.path == *"src/lib.rs"));
+        assert!(
+            matches!(&app.items[1], TreeItem::File { change, .. } if change.path == *"src/lib.rs")
+        );
     }
 
     #[test]

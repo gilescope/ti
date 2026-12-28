@@ -40,10 +40,25 @@ pub struct Commit {
     pub subject: String,
 }
 
+/// The commits a branch adds to the default branch it forked from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchHistory {
-    pub upstream: String,
-    pub commit_count: usize,
+    /// Where the branch forked from, e.g. `origin/main`.
+    pub base: String,
+    /// `base..HEAD`, newest first as `git log` lists them.
+    pub commits: Vec<BranchCommit>,
+    /// Upstream commits HEAD does not have yet.
+    pub behind: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchCommit {
+    pub commit: Commit,
+    pub added: usize,
+    pub removed: usize,
+    /// Already on the branch's upstream. A branch with no upstream has
+    /// pushed nothing.
+    pub pushed: bool,
 }
 
 /// One status section, listed flat like `tig status`: every file on its own
@@ -130,43 +145,59 @@ impl Repository {
         }))
     }
 
+    /// Measured from the default branch (`origin/HEAD`, else a local `main`
+    /// or `master`), not from `@{upstream}`: once a branch is pushed its
+    /// upstream is itself, which would always count zero commits.
     pub fn branch_history(&self) -> Option<BranchHistory> {
-        let upstream = Command::new("git")
-            .current_dir(&self.root)
-            .args([
-                "rev-parse",
-                "--abbrev-ref",
-                "--symbolic-full-name",
-                "@{upstream}",
-            ])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())?
-            .trim()
-            .to_owned();
-        let base = Command::new("git")
-            .current_dir(&self.root)
-            .args(["merge-base", "HEAD", &upstream])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())?
-            .trim()
-            .to_owned();
-        let count = Command::new("git")
-            .current_dir(&self.root)
-            .args(["rev-list", "--count", &format!("{base}..HEAD")])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())?
-            .trim()
-            .parse()
-            .ok()?;
+        let git = |args: &[&str]| {
+            run_git(&self.root, args)
+                .ok()
+                .map(|out| out.trim().to_owned())
+                .filter(|out| !out.is_empty())
+        };
+        let branch = git(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
+        let upstream = git(&[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ]);
+        let remote_default = git(&[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ]);
+        let base = remote_default
+            .into_iter()
+            .chain(["main", "master"].map(str::to_owned))
+            .filter(|candidate| branch.as_ref() != Some(candidate))
+            .chain(upstream.clone())
+            .find(|candidate| git(&["rev-parse", "--verify", "--quiet", candidate]).is_some())?;
+        let log = run_git(
+            &self.root,
+            [
+                "log",
+                "--format=%x01%H%x00%s",
+                "--shortstat",
+                "-n",
+                "200",
+                &format!("{base}..HEAD"),
+            ],
+        )
+        .ok()?;
+        let unpushed = upstream
+            .as_ref()
+            .map(|upstream| git(&["rev-list", &format!("{upstream}..HEAD")]).unwrap_or_default());
+        let unpushed: Option<Vec<&str>> = unpushed.as_deref().map(|list| list.lines().collect());
+        let behind = upstream
+            .and_then(|upstream| git(&["rev-list", "--count", &format!("HEAD..{upstream}")]))
+            .and_then(|count| count.parse().ok())
+            .unwrap_or(0);
         Some(BranchHistory {
-            upstream,
-            commit_count: count,
+            base,
+            commits: parse_branch_log(&log, unpushed.as_deref()),
+            behind,
         })
     }
 
@@ -177,6 +208,32 @@ impl Repository {
             .then_some(group)
             .into_iter()
             .collect())
+    }
+
+    /// The commit's full message as a Markdown page: subject as the heading,
+    /// body below, then the short hash, author and date.
+    pub fn commit_message(&self, commit: &Commit) -> Result<String> {
+        let text = run_git(
+            &self.root,
+            [
+                "log",
+                "-1",
+                "--date=short",
+                "--format=%h%x00%an%x00%ad%x00%s%x00%b",
+                &commit.revision,
+            ],
+        )?;
+        let mut fields = text.splitn(5, '\0');
+        let mut next = || fields.next().unwrap_or("").trim();
+        let (short, author, date, subject, body) = (next(), next(), next(), next(), next());
+        let body = if body.is_empty() {
+            String::new()
+        } else {
+            format!("{body}\n\n")
+        };
+        Ok(format!(
+            "# {subject}\n\n{body}---\n\n`{short}` · {author} · {date}\n"
+        ))
     }
 
     pub fn diff(&self, change: &Change, context_lines: usize) -> Result<String> {
@@ -383,6 +440,8 @@ impl Repository {
         Command::new("git")
             .current_dir(&self.root)
             .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            // `--quiet` hides only errors: the hash would paint over the TUI.
+            .stdout(Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
     }
@@ -477,6 +536,36 @@ pub fn groups_from_changes(
 fn group_from_changes(kind: ChangeKind, mut changes: Vec<Change>) -> ChangeGroup {
     changes.sort_by(|a, b| a.path.cmp(&b.path));
     ChangeGroup { kind, changes }
+}
+
+/// Parse `git log --format=%x01%H%x00%s --shortstat` output. `unpushed`
+/// holds the revisions not yet on the upstream; `None` means no upstream.
+fn parse_branch_log(log: &str, unpushed: Option<&[&str]>) -> Vec<BranchCommit> {
+    let count = |stat: &str, noun: &str| {
+        stat.split(", ")
+            .find(|part| part.contains(noun))
+            .and_then(|part| part.split_whitespace().next()?.parse().ok())
+            .unwrap_or(0)
+    };
+    log.split('\x01')
+        .filter_map(|entry| {
+            let (header, rest) = entry.split_once('\n').unwrap_or((entry, ""));
+            let (revision, subject) = header.split_once('\0')?;
+            let stat = rest
+                .lines()
+                .find(|line| line.contains("changed"))
+                .unwrap_or("");
+            Some(BranchCommit {
+                commit: Commit {
+                    revision: revision.to_owned(),
+                    subject: subject.to_owned(),
+                },
+                added: count(stat, "insertion"),
+                removed: count(stat, "deletion"),
+                pushed: unpushed.is_some_and(|unpushed| !unpushed.contains(&revision)),
+            })
+        })
+        .collect()
 }
 
 fn run_git<I, S>(path: &Path, args: I) -> Result<String>
@@ -865,5 +954,130 @@ mod tests {
         let groups = Repository::open(path).unwrap().changes().unwrap();
         assert_eq!(groups[0].kind, ChangeKind::Untracked);
         assert_eq!(groups[0].changes[0].path, PathBuf::from("src/New.lean"));
+    }
+
+    #[test]
+    fn parses_branch_log_stats_and_push_state() {
+        let log = "\x01aaa\0fix: comments only\n\n 1 file changed, 4 insertions(+), 4 deletions(-)\n\
+                   \x01bbb\0feat: real change\n\n 3 files changed, 210 insertions(+), 31 deletions(-)\n\
+                   \x01ccc\0test: add only\n\n 1 file changed, 88 insertions(+)\n\
+                   \x01ddd\0chore: empty\n";
+        let commits = parse_branch_log(log, Some(&["aaa"]));
+        let summary: Vec<_> = commits
+            .iter()
+            .map(|c| {
+                (
+                    c.commit.revision.as_str(),
+                    c.commit.subject.as_str(),
+                    c.added,
+                    c.removed,
+                    c.pushed,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("aaa", "fix: comments only", 4, 4, false),
+                ("bbb", "feat: real change", 210, 31, true),
+                ("ccc", "test: add only", 88, 0, true),
+                ("ddd", "chore: empty", 0, 0, true),
+            ]
+        );
+        assert!(parse_branch_log(log, None).iter().all(|c| !c.pushed));
+    }
+
+    fn git(path: &Path, args: &[&str]) {
+        let hardened = [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        let status = Command::new("git")
+            .current_dir(path)
+            .args(hardened)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// A clone of an upstream with one commit on `main`, switched to `feature`.
+    fn feature_clone() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        let upstream = directory.path().join("upstream");
+        let work = directory.path().join("work");
+        std::fs::create_dir(&upstream).unwrap();
+        git(&upstream, &["init", "-b", "main"]);
+        git(&upstream, &["commit", "--allow-empty", "-m", "base"]);
+        git(directory.path(), &["clone", "upstream", "work"]);
+        git(&work, &["switch", "-c", "feature"]);
+        directory
+    }
+
+    fn commit_file(path: &Path, name: &str, text: &str, message: &str) {
+        std::fs::write(path.join(name), text).unwrap();
+        git(path, &["add", name]);
+        git(path, &["commit", "-m", message]);
+    }
+
+    #[test]
+    fn a_pushed_branch_counts_commits_since_the_default_branch() {
+        let directory = feature_clone();
+        let work = directory.path().join("work");
+        commit_file(&work, "a.txt", "one\n", "first");
+        git(&work, &["push", "-u", "origin", "feature"]);
+        commit_file(&work, "a.txt", "one\ntwo\nthree\n", "second");
+        commit_file(&work, "b.txt", "b\n", "third");
+
+        let history = Repository::open(&work).unwrap().branch_history().unwrap();
+        assert_eq!(history.base, "origin/main");
+        let rows: Vec<_> = history
+            .commits
+            .iter()
+            .map(|c| (c.commit.subject.as_str(), c.added, c.removed, c.pushed))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("third", 1, 0, false),
+                ("second", 2, 0, false),
+                ("first", 1, 0, true)
+            ]
+        );
+        assert_eq!(history.behind, 0);
+    }
+
+    #[test]
+    fn a_branch_never_pushed_has_history_and_nothing_pushed() {
+        let directory = feature_clone();
+        let work = directory.path().join("work");
+        commit_file(&work, "a.txt", "one\n", "first");
+
+        let history = Repository::open(&work).unwrap().branch_history().unwrap();
+        assert_eq!(history.base, "origin/main");
+        assert_eq!(history.commits.len(), 1);
+        assert!(!history.commits[0].pushed);
+    }
+
+    #[test]
+    fn the_default_branch_itself_has_no_branch_history() {
+        let directory = feature_clone();
+        let work = directory.path().join("work");
+        git(&work, &["switch", "main"]);
+        let history = Repository::open(&work).unwrap().branch_history();
+        assert!(
+            history
+                .as_ref()
+                .is_none_or(|history| history.commits.is_empty()),
+            "{history:?}"
+        );
     }
 }

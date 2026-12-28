@@ -52,6 +52,9 @@ const LIVE_GREEN: Color = Color::Rgb(0, 255, 65);
 const BODY: Color = Color::Rgb(200, 208, 220);
 const MUTED: Color = Color::Rgb(138, 150, 166);
 const NEAR_BLACK: Color = Color::Rgb(13, 2, 8);
+/// The file list's selection while the diff has focus: STRUCTURAL at half
+/// strength, so the open file stays marked without competing for the eye.
+const RESTING_SELECTION: Color = Color::Rgb(13, 64, 97);
 const ADDED_BACKGROUND: Color = Color::Rgb(0, 48, 24);
 const REMOVED_BACKGROUND: Color = Color::Rgb(61, 10, 25);
 const ADDED_CHANGE_BACKGROUND: Color = Color::Rgb(0, 111, 50);
@@ -93,11 +96,81 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_diff(frame, app, columns[1]);
 }
 
+/// A commit row in the file list: a green `+` gutter when unpushed, the
+/// fold marker, the subject, its `+a −r` line counts and a bar scaled to the
+/// branch's `largest` commit, padded or cut to exactly `width` columns.
+pub fn commit_row(
+    commit: &crate::git::BranchCommit,
+    largest: usize,
+    expanded: bool,
+    width: usize,
+) -> Line<'static> {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let size = commit.added + commit.removed;
+    let stats = [(commit.added, '+'), (commit.removed, '−')]
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, sign)| format!("{sign}{count}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let bar = match size {
+        0 => ' ',
+        _ => BARS[(size * BARS.len()).div_ceil(largest.max(size)) - 1],
+    };
+    let (gutter, colour) = if commit.pushed {
+        (' ', BODY)
+    } else {
+        ('+', LIVE_GREEN)
+    };
+    let marker = if expanded { '▾' } else { '▸' };
+    let stats = format!(" {stats}");
+    let room = width.saturating_sub(3 + stats.width() + 2);
+    Line::from(vec![
+        Span::styled(format!("{gutter}{marker} "), Style::default().fg(colour)),
+        Span::styled(
+            fit_text(&commit.commit.subject, room),
+            Style::default().fg(colour),
+        ),
+        Span::styled(stats, Style::default().fg(MUTED)),
+        Span::styled(format!(" {bar}"), Style::default().fg(STRUCTURAL)),
+    ])
+}
+
+/// `text` cut to `width` columns with a trailing `…`, or padded to it.
+fn fit_text(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return format!("{text}{}", " ".repeat(width - text.width()));
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for character in text.chars() {
+        let char_width = character.width().unwrap_or(0);
+        if used + char_width + 1 > width {
+            break;
+        }
+        out.push(character);
+        used += char_width;
+    }
+    out.push('…');
+    format!("{out}{}", " ".repeat(width.saturating_sub(used + 1)))
+}
+
+/// The selected file-list row: bright when the list has focus, dimmed (but
+/// still shown) while the diff does.
+fn selection_style(focused: bool) -> Style {
+    if focused {
+        Style::default()
+            .fg(NEAR_BLACK)
+            .bg(STRUCTURAL)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(BODY).bg(RESTING_SELECTION)
+    }
+}
+
 fn draw_tree(frame: &mut Frame, app: &App, area: Rect) {
     let viewport_height = usize::from(area.height.saturating_sub(2)).max(1);
-    let first_visible = app
-        .selected
-        .saturating_sub(viewport_height.saturating_sub(1));
+    let first_visible = app.tree_first_visible(viewport_height);
     let lines = app
         .items
         .iter()
@@ -105,7 +178,7 @@ fn draw_tree(frame: &mut Frame, app: &App, area: Rect) {
         .skip(first_visible)
         .take(viewport_height)
         .map(|(index, item)| {
-            let selected = index == app.selected && app.focused_pane == Pane::Tree;
+            let selected = index == app.selected;
             let prefix = "  ".repeat(item.depth());
             let mut spans = match item {
                 TreeItem::Group { expanded, .. } => {
@@ -115,17 +188,28 @@ fn draw_tree(frame: &mut Frame, app: &App, area: Rect) {
                         Style::default().fg(STRUCTURAL),
                     )]
                 }
-                TreeItem::File { change } => {
+                TreeItem::Commit { offset, expanded } => app
+                    .branch_commits()
+                    .get(*offset)
+                    .map(|commit| {
+                        let largest = app
+                            .branch_commits()
+                            .iter()
+                            .map(|c| c.added + c.removed)
+                            .max()
+                            .unwrap_or(0);
+                        let width = usize::from(area.width.saturating_sub(2));
+                        commit_row(commit, largest, *expanded, width).spans
+                    })
+                    .unwrap_or_default(),
+                TreeItem::File { change, .. } => {
                     let mut spans = vec![Span::raw(prefix)];
                     spans.extend(file_row(change));
                     spans
                 }
             };
             if selected {
-                let style = Style::default()
-                    .fg(NEAR_BLACK)
-                    .bg(STRUCTURAL)
-                    .add_modifier(Modifier::BOLD);
+                let style = selection_style(app.focused_pane == Pane::Tree);
                 for span in &mut spans {
                     span.style = style;
                 }
@@ -216,6 +300,7 @@ fn draw_diff(frame: &mut Frame, app: &mut App, area: Rect) {
                 app.context_lines
             )
         }
+        None if app.message_view => " COMMIT MESSAGE ".to_owned(),
         None => " Diff ".to_owned(),
     };
     let viewport_width = usize::from(area.width.saturating_sub(2));
@@ -285,7 +370,12 @@ fn draw_diff(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn paint_diff_line_backgrounds(frame: &mut Frame, app: &App, area: Rect) {
-    if app.preview_pending() || app.file_view || area.width < 3 || area.height < 3 {
+    if app.preview_pending()
+        || app.file_view
+        || app.message_view
+        || area.width < 3
+        || area.height < 3
+    {
         return;
     }
     let content = Rect::new(
@@ -1015,6 +1105,9 @@ pub(crate) fn intraline_change_ranges(
         .map(|change| (change.tag(), change.value()))
         .collect();
     slide_runs(&mut changes);
+    if !related(&changes) {
+        return (old_ranges, new_ranges);
+    }
     for (tag, value) in changes {
         let length = value.len();
         match tag {
@@ -1035,6 +1128,30 @@ pub(crate) fn intraline_change_ranges(
     }
     flush(&mut deleted, &mut inserted);
     (old_ranges, new_ranges)
+}
+
+/// Share of visible (non-whitespace) text two lines have in common below
+/// which they are a rewrite, not an edit, as delta's `max-line-distance`
+/// (default 0.6). Emphasising a rewrite marks only the stray spaces and
+/// punctuation the lines happen to share, which reads as noise.
+const MIN_LINE_SIMILARITY: f32 = 0.4;
+
+fn related(changes: &[(ChangeTag, &str)]) -> bool {
+    let visible = |text: &str| text.chars().filter(|c| !c.is_whitespace()).count();
+    let (mut shared, mut total) = (0, 0);
+    for &(tag, value) in changes {
+        let count = visible(value);
+        match tag {
+            // Counted once per side, so a fully shared line scores 1.
+            ChangeTag::Equal => {
+                shared += 2 * count;
+                total += 2 * count;
+            }
+            ChangeTag::Delete | ChangeTag::Insert => total += count,
+        }
+    }
+    // Lossy usize to f32 is fine: a ratio of line lengths.
+    total == 0 || shared as f32 >= MIN_LINE_SIMILARITY * total as f32
 }
 
 /// Word runs, whitespace runs and single punctuation characters, so `true,`
@@ -1377,6 +1494,22 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_lines_get_no_word_highlights() {
+        // Only `let`, `=`, `();` and the spaces are shared: emphasising the
+        // rest would claim the punctuation survived a rewrite.
+        let (old, new) = intraline_change_ranges(
+            "    let at = default_layout();",
+            "    let mut bad_k = raw.clone();",
+        );
+        assert_eq!(old, Vec::<Range<usize>>::new());
+        assert_eq!(new, Vec::<Range<usize>>::new());
+        // A rename keeps most of the line, so it still highlights.
+        let (old, new) = intraline_change_ranges("let x = compute(a);", "let y = compute(a);");
+        assert_eq!(old, vec![4..5]);
+        assert_eq!(new, vec![4..5]);
+    }
+
+    #[test]
     fn inserted_words_slide_to_end_after_the_repeated_token() {
         // Myers may match either `true`; the edit a reader made appends after the first.
         let old = "reqwest = { workspace = true }";
@@ -1581,5 +1714,90 @@ mod tests {
     fn cargo_lock_uses_the_toml_grammar() {
         let rendered = highlighted_file("version = 4", Some("lock"));
         assert!(rendered[0].spans.len() > 1);
+    }
+
+    fn branch_commit(
+        subject: &str,
+        added: usize,
+        removed: usize,
+        pushed: bool,
+    ) -> crate::git::BranchCommit {
+        crate::git::BranchCommit {
+            commit: crate::git::Commit {
+                revision: "0".repeat(40),
+                subject: subject.to_owned(),
+            },
+            added,
+            removed,
+            pushed,
+        }
+    }
+
+    fn line_text(line: &Line) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn the_selected_file_stays_marked_when_the_diff_has_focus() {
+        let (focused, resting) = (selection_style(true), selection_style(false));
+        assert_eq!(focused.bg, Some(STRUCTURAL));
+        assert_eq!(resting.bg, Some(RESTING_SELECTION));
+        assert_ne!(resting.bg, focused.bg);
+    }
+
+    #[test]
+    fn an_unpushed_commit_row_wears_a_green_plus_and_a_pushed_one_does_not() {
+        let unpushed = commit_row(&branch_commit("fix: tidy", 12, 2, false), 12, false, 50);
+        let text = line_text(&unpushed);
+        assert!(text.starts_with('+'), "{text:?}");
+        let subject = unpushed
+            .spans
+            .iter()
+            .find(|s| s.content.contains("fix: tidy"))
+            .unwrap();
+        assert_eq!(subject.style.fg, Some(LIVE_GREEN));
+
+        let pushed = commit_row(&branch_commit("feat: rail", 210, 31, true), 241, false, 50);
+        let text = line_text(&pushed);
+        assert!(text.starts_with(' '), "{text:?}");
+        let subject = pushed
+            .spans
+            .iter()
+            .find(|s| s.content.contains("feat: rail"))
+            .unwrap();
+        assert_eq!(subject.style.fg, Some(BODY));
+    }
+
+    #[test]
+    fn a_commit_row_shows_its_fold_size_and_bar_in_exactly_its_width() {
+        let small = line_text(&commit_row(
+            &branch_commit("small", 4, 4, false),
+            241,
+            false,
+            40,
+        ));
+        let big = line_text(&commit_row(
+            &branch_commit("big", 210, 31, true),
+            241,
+            true,
+            40,
+        ));
+        assert!(
+            small.contains('▸') && big.contains('▾'),
+            "{small:?} {big:?}"
+        );
+        assert!(small.contains("+4") && small.contains("−4"), "{small:?}");
+        assert!(big.contains("+210") && big.contains("−31"), "{big:?}");
+        assert!(big.trim_end().ends_with('█'), "{big:?}");
+        assert!(!small.trim_end().ends_with('█'), "{small:?}");
+        assert_eq!(small.width(), 40, "{small:?}");
+        assert_eq!(big.width(), 40, "{big:?}");
+        let long = "docs: a subject far too long to fit in the narrow file pane";
+        let cut = line_text(&commit_row(&branch_commit(long, 1, 0, false), 1, false, 30));
+        assert_eq!(cut.width(), 30, "{cut:?}");
+        assert!(cut.contains('…'), "{cut:?}");
     }
 }
