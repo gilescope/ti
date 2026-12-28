@@ -93,6 +93,65 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_diff(frame, app, columns[1]);
 }
 
+/// A commit row in the file list: a green `+` gutter when unpushed, the
+/// fold marker, the subject, its `+a −r` line counts and a bar scaled to the
+/// branch's `largest` commit, padded or cut to exactly `width` columns.
+pub fn commit_row(
+    commit: &crate::git::BranchCommit,
+    largest: usize,
+    expanded: bool,
+    width: usize,
+) -> Line<'static> {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let size = commit.added + commit.removed;
+    let stats = [(commit.added, '+'), (commit.removed, '−')]
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, sign)| format!("{sign}{count}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let bar = match size {
+        0 => ' ',
+        _ => BARS[(size * BARS.len()).div_ceil(largest.max(size)) - 1],
+    };
+    let (gutter, colour) = if commit.pushed {
+        (' ', BODY)
+    } else {
+        ('+', LIVE_GREEN)
+    };
+    let marker = if expanded { '▾' } else { '▸' };
+    let stats = format!(" {stats}");
+    let room = width.saturating_sub(3 + stats.width() + 2);
+    Line::from(vec![
+        Span::styled(format!("{gutter}{marker} "), Style::default().fg(colour)),
+        Span::styled(
+            fit_text(&commit.commit.subject, room),
+            Style::default().fg(colour),
+        ),
+        Span::styled(stats, Style::default().fg(MUTED)),
+        Span::styled(format!(" {bar}"), Style::default().fg(STRUCTURAL)),
+    ])
+}
+
+/// `text` cut to `width` columns with a trailing `…`, or padded to it.
+fn fit_text(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return format!("{text}{}", " ".repeat(width - text.width()));
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for character in text.chars() {
+        let char_width = character.width().unwrap_or(0);
+        if used + char_width + 1 > width {
+            break;
+        }
+        out.push(character);
+        used += char_width;
+    }
+    out.push('…');
+    format!("{out}{}", " ".repeat(width.saturating_sub(used + 1)))
+}
+
 fn draw_tree(frame: &mut Frame, app: &App, area: Rect) {
     let viewport_height = usize::from(area.height.saturating_sub(2)).max(1);
     let first_visible = app
@@ -115,7 +174,21 @@ fn draw_tree(frame: &mut Frame, app: &App, area: Rect) {
                         Style::default().fg(STRUCTURAL),
                     )]
                 }
-                TreeItem::File { change } => {
+                TreeItem::Commit { offset, expanded } => app
+                    .branch_commits()
+                    .get(*offset)
+                    .map(|commit| {
+                        let largest = app
+                            .branch_commits()
+                            .iter()
+                            .map(|c| c.added + c.removed)
+                            .max()
+                            .unwrap_or(0);
+                        let width = usize::from(area.width.saturating_sub(2));
+                        commit_row(commit, largest, *expanded, width).spans
+                    })
+                    .unwrap_or_default(),
+                TreeItem::File { change, .. } => {
                     let mut spans = vec![Span::raw(prefix)];
                     spans.extend(file_row(change));
                     spans
@@ -216,6 +289,7 @@ fn draw_diff(frame: &mut Frame, app: &mut App, area: Rect) {
                 app.context_lines
             )
         }
+        None if app.message_view => " COMMIT MESSAGE ".to_owned(),
         None => " Diff ".to_owned(),
     };
     let viewport_width = usize::from(area.width.saturating_sub(2));
@@ -285,7 +359,12 @@ fn draw_diff(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn paint_diff_line_backgrounds(frame: &mut Frame, app: &App, area: Rect) {
-    if app.preview_pending() || app.file_view || area.width < 3 || area.height < 3 {
+    if app.preview_pending()
+        || app.file_view
+        || app.message_view
+        || area.width < 3
+        || area.height < 3
+    {
         return;
     }
     let content = Rect::new(
@@ -1581,5 +1660,82 @@ mod tests {
     fn cargo_lock_uses_the_toml_grammar() {
         let rendered = highlighted_file("version = 4", Some("lock"));
         assert!(rendered[0].spans.len() > 1);
+    }
+
+    fn branch_commit(
+        subject: &str,
+        added: usize,
+        removed: usize,
+        pushed: bool,
+    ) -> crate::git::BranchCommit {
+        crate::git::BranchCommit {
+            commit: crate::git::Commit {
+                revision: "0".repeat(40),
+                subject: subject.to_owned(),
+            },
+            added,
+            removed,
+            pushed,
+        }
+    }
+
+    fn line_text(line: &Line) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn an_unpushed_commit_row_wears_a_green_plus_and_a_pushed_one_does_not() {
+        let unpushed = commit_row(&branch_commit("fix: tidy", 12, 2, false), 12, false, 50);
+        let text = line_text(&unpushed);
+        assert!(text.starts_with('+'), "{text:?}");
+        let subject = unpushed
+            .spans
+            .iter()
+            .find(|s| s.content.contains("fix: tidy"))
+            .unwrap();
+        assert_eq!(subject.style.fg, Some(LIVE_GREEN));
+
+        let pushed = commit_row(&branch_commit("feat: rail", 210, 31, true), 241, false, 50);
+        let text = line_text(&pushed);
+        assert!(text.starts_with(' '), "{text:?}");
+        let subject = pushed
+            .spans
+            .iter()
+            .find(|s| s.content.contains("feat: rail"))
+            .unwrap();
+        assert_eq!(subject.style.fg, Some(BODY));
+    }
+
+    #[test]
+    fn a_commit_row_shows_its_fold_size_and_bar_in_exactly_its_width() {
+        let small = line_text(&commit_row(
+            &branch_commit("small", 4, 4, false),
+            241,
+            false,
+            40,
+        ));
+        let big = line_text(&commit_row(
+            &branch_commit("big", 210, 31, true),
+            241,
+            true,
+            40,
+        ));
+        assert!(
+            small.contains('▸') && big.contains('▾'),
+            "{small:?} {big:?}"
+        );
+        assert!(small.contains("+4") && small.contains("−4"), "{small:?}");
+        assert!(big.contains("+210") && big.contains("−31"), "{big:?}");
+        assert!(big.trim_end().ends_with('█'), "{big:?}");
+        assert!(!small.trim_end().ends_with('█'), "{small:?}");
+        assert_eq!(small.width(), 40, "{small:?}");
+        assert_eq!(big.width(), 40, "{big:?}");
+        let long = "docs: a subject far too long to fit in the narrow file pane";
+        let cut = line_text(&commit_row(&branch_commit(long, 1, 0, false), 1, false, 30));
+        assert_eq!(cut.width(), 30, "{cut:?}");
+        assert!(cut.contains('…'), "{cut:?}");
     }
 }

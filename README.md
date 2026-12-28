@@ -46,8 +46,17 @@ longest path needs; drag the divider to make it narrower still. Drag
 within the right pane to copy selected text through OSC 52 (supported by most
 modern terminal emulators).
 
-While reviewing commits in the left pane, `-` selects an older commit and `+`
-returns toward `HEAD`; the footer shows its abbreviated SHA and subject.
+On a branch, the file list continues past the worktree with one row per
+commit since the default branch (`origin/HEAD`, else `main` or `master`),
+newest first. Unpushed commits wear a green `+`; each row ends with the
+commit's added and removed line counts and a bar scaled to the branch's
+biggest commit, so a comment-only commit is easy to tell from the real change.
+Selecting a commit shows its message as Markdown; Enter unfolds it into its
+files, each showing that commit's diff. `-` and `+` jump to the next older or
+newer commit row; staging keys leave committed items alone.
+
+Off a branch, `-` selects an older commit and `+` returns toward `HEAD`; the
+footer shows its abbreviated SHA and subject.
 
 Rust, TOML, JavaScript, TypeScript, TSX, Lean, Markdown, and JSON diffs are highlighted with
 Tree-sitter. Text patches are evaluated with Myers and patience algorithms
