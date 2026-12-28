@@ -440,6 +440,8 @@ impl Repository {
         Command::new("git")
             .current_dir(&self.root)
             .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            // `--quiet` hides only errors: the hash would paint over the TUI.
+            .stdout(Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
     }
