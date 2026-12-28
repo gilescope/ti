@@ -7,8 +7,8 @@ use crossterm::{
     execute, terminal,
 };
 #[cfg(target_os = "macos")]
-use std::process::{Command, Stdio};
-use std::{env, io, time::Duration};
+use std::process::Stdio;
+use std::{env, io, process::Command, time::Duration};
 use ti::{
     app::{App, Pane},
     render,
@@ -37,7 +37,10 @@ fn run_loop(app: &mut App, terminal: &mut ratatui::DefaultTerminal) -> Result<()
         if event::poll(Duration::from_millis(25))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    handle_key(app, key.code)?;
+                    match shell_out_for(key.code) {
+                        Some(command) => shell_out(terminal, app, command)?,
+                        None => handle_key(app, key.code)?,
+                    }
                 }
                 Event::Mouse(mouse) => handle_mouse(app, mouse, terminal::size()?)?,
                 _ => {}
@@ -45,6 +48,67 @@ fn run_loop(app: &mut App, terminal: &mut ratatui::DefaultTerminal) -> Result<()
         }
     }
     Ok(())
+}
+
+/// A git command `ti` hands the whole terminal to, as tig's status view does
+/// for `C`: git's own editor, hooks, signing and credential prompts all work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellOut {
+    Commit,
+    Push,
+}
+
+impl ShellOut {
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Commit => &["commit"],
+            Self::Push => &["push"],
+        }
+    }
+
+    /// Whether to hold git's output on screen until Enter.
+    fn pauses(self, succeeded: bool) -> bool {
+        self == Self::Push || !succeeded
+    }
+}
+
+fn shell_out_for(key: KeyCode) -> Option<ShellOut> {
+    match key {
+        KeyCode::Char('C') => Some(ShellOut::Commit),
+        KeyCode::Char('P') => Some(ShellOut::Push),
+        _ => None,
+    }
+}
+
+fn shell_out(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    command: ShellOut,
+) -> Result<()> {
+    let _ = execute!(io::stdout(), DisableMouseCapture);
+    ratatui::restore();
+    let status = Command::new("git")
+        .args(command.args())
+        .current_dir(app.repository.root())
+        .status();
+    let succeeded = match &status {
+        Ok(status) => status.success(),
+        Err(error) => {
+            eprintln!(
+                "ti: could not run `git {}`: {error}",
+                command.args().join(" ")
+            );
+            false
+        }
+    };
+    if command.pauses(succeeded) {
+        println!("\nPress Enter to return to ti.");
+        io::stdin().read_line(&mut String::new())?;
+    }
+    *terminal = ratatui::init();
+    execute!(io::stdout(), EnableMouseCapture)?;
+    terminal.clear()?;
+    app.refresh()
 }
 
 fn handle_mouse(app: &mut App, mouse: MouseEvent, size: (u16, u16)) -> Result<()> {
@@ -288,6 +352,19 @@ mod tests {
         let below = mouse_at(MouseEventKind::Down(MouseButton::Left), 2, 30);
         handle_mouse(&mut app, below, size).unwrap();
         assert_eq!(app.selected, 2);
+    }
+
+    #[test]
+    fn capital_c_commits_and_capital_p_pushes() {
+        assert_eq!(shell_out_for(KeyCode::Char('C')), Some(ShellOut::Commit));
+        assert_eq!(shell_out_for(KeyCode::Char('P')), Some(ShellOut::Push));
+        assert_eq!(shell_out_for(KeyCode::Char('c')), None);
+        assert_eq!(ShellOut::Commit.args(), ["commit"]);
+        assert_eq!(ShellOut::Push.args(), ["push"]);
+        // The editor closing is answer enough; a failure or a push's output is not.
+        assert!(!ShellOut::Commit.pauses(true));
+        assert!(ShellOut::Commit.pauses(false));
+        assert!(ShellOut::Push.pauses(true));
     }
 
     #[test]

@@ -37,6 +37,8 @@ when removed.
 - `+` / `-` — increase/decrease patch context while keeping the current diff line anchored
 - `j`/`k` or `[`/`]` — move between diff hunks
 - `r` — refresh Git state
+- `C` — `git commit` (your editor and hooks run as usual), then refresh
+- `P` — `git push`, showing its output until Enter
 - `[` / `]` — select the previous/next diff hunk
 - `a` — stage the selected unstaged hunk
 - `u` — in the file list, stage/unstage the whole selected file (or a whole group); in the diff, toggle the selected hunk
