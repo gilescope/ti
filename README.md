@@ -41,7 +41,8 @@ when removed.
 - `a` — stage the selected unstaged hunk
 - `u` — in the file list, stage/unstage the whole selected file (or a whole group); in the diff, toggle the selected hunk
 
-Mouse wheel scrolls the right pane. The file pane is only as wide as its
+Mouse wheel scrolls the pane under the pointer: over the file list it moves
+the highlight, and a click selects a file. The file pane is only as wide as its
 longest path needs; drag the divider to make it narrower still. Drag
 within the right pane to copy selected text through OSC 52 (supported by most
 modern terminal emulators).

@@ -154,9 +154,7 @@ fn fit_text(text: &str, width: usize) -> String {
 
 fn draw_tree(frame: &mut Frame, app: &App, area: Rect) {
     let viewport_height = usize::from(area.height.saturating_sub(2)).max(1);
-    let first_visible = app
-        .selected
-        .saturating_sub(viewport_height.saturating_sub(1));
+    let first_visible = app.tree_first_visible(viewport_height);
     let lines = app
         .items
         .iter()

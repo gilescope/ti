@@ -207,6 +207,27 @@ impl App {
         Ok(())
     }
 
+    /// The first item shown in a file list `viewport_height` rows tall: it
+    /// scrolls just enough to keep the selection on screen.
+    pub fn tree_first_visible(&self, viewport_height: usize) -> usize {
+        self.selected
+            .saturating_sub(viewport_height.max(1).saturating_sub(1))
+    }
+
+    /// Selects the item drawn on `row` of the file list's content; a row past
+    /// the last item changes nothing.
+    pub fn click_tree_row(&mut self, row: usize, viewport_height: usize) -> Result<()> {
+        if row >= viewport_height {
+            return Ok(());
+        }
+        let index = self.tree_first_visible(viewport_height) + row;
+        if index < self.items.len() && index != self.selected {
+            self.selected = index;
+            self.schedule_preview();
+        }
+        Ok(())
+    }
+
     pub fn select_previous(&mut self) -> Result<()> {
         self.selected = self.selected.saturating_sub(1);
         self.schedule_preview();
