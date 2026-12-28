@@ -52,6 +52,9 @@ const LIVE_GREEN: Color = Color::Rgb(0, 255, 65);
 const BODY: Color = Color::Rgb(200, 208, 220);
 const MUTED: Color = Color::Rgb(138, 150, 166);
 const NEAR_BLACK: Color = Color::Rgb(13, 2, 8);
+/// The file list's selection while the diff has focus: STRUCTURAL at half
+/// strength, so the open file stays marked without competing for the eye.
+const RESTING_SELECTION: Color = Color::Rgb(13, 64, 97);
 const ADDED_BACKGROUND: Color = Color::Rgb(0, 48, 24);
 const REMOVED_BACKGROUND: Color = Color::Rgb(61, 10, 25);
 const ADDED_CHANGE_BACKGROUND: Color = Color::Rgb(0, 111, 50);
@@ -152,6 +155,19 @@ fn fit_text(text: &str, width: usize) -> String {
     format!("{out}{}", " ".repeat(width.saturating_sub(used + 1)))
 }
 
+/// The selected file-list row: bright when the list has focus, dimmed (but
+/// still shown) while the diff does.
+fn selection_style(focused: bool) -> Style {
+    if focused {
+        Style::default()
+            .fg(NEAR_BLACK)
+            .bg(STRUCTURAL)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(BODY).bg(RESTING_SELECTION)
+    }
+}
+
 fn draw_tree(frame: &mut Frame, app: &App, area: Rect) {
     let viewport_height = usize::from(area.height.saturating_sub(2)).max(1);
     let first_visible = app.tree_first_visible(viewport_height);
@@ -162,7 +178,7 @@ fn draw_tree(frame: &mut Frame, app: &App, area: Rect) {
         .skip(first_visible)
         .take(viewport_height)
         .map(|(index, item)| {
-            let selected = index == app.selected && app.focused_pane == Pane::Tree;
+            let selected = index == app.selected;
             let prefix = "  ".repeat(item.depth());
             let mut spans = match item {
                 TreeItem::Group { expanded, .. } => {
@@ -193,10 +209,7 @@ fn draw_tree(frame: &mut Frame, app: &App, area: Rect) {
                 }
             };
             if selected {
-                let style = Style::default()
-                    .fg(NEAR_BLACK)
-                    .bg(STRUCTURAL)
-                    .add_modifier(Modifier::BOLD);
+                let style = selection_style(app.focused_pane == Pane::Tree);
                 for span in &mut spans {
                     span.style = style;
                 }
@@ -1725,6 +1738,14 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn the_selected_file_stays_marked_when_the_diff_has_focus() {
+        let (focused, resting) = (selection_style(true), selection_style(false));
+        assert_eq!(focused.bg, Some(STRUCTURAL));
+        assert_eq!(resting.bg, Some(RESTING_SELECTION));
+        assert_ne!(resting.bg, focused.bg);
     }
 
     #[test]
